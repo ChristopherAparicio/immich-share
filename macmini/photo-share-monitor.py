@@ -717,10 +717,32 @@ def _ratelimit_15m(c):
 SCRIPT = r"""
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[<>&"']/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]));
-const fr=navigator.language.startsWith('fr');
+const languageKey='immich-share.uiLanguage';
+let fr=navigator.language.startsWith('fr');
+try{
+ const saved=localStorage.getItem(languageKey);
+ if(saved==='fr'||saved==='en')fr=saved==='fr'
+}catch{} // Storage may be disabled.
 const t=(f,e)=>fr?f:e;
-document.documentElement.lang=t('fr','en');
-if(!fr) document.querySelectorAll('[data-en]').forEach(n=>n.textContent=n.dataset.en);
+// Keep both translations for labels that change while a request is in flight.
+const labels=new Map(Array.from(document.querySelectorAll('[data-en]'),n=>[n,[n.textContent,n.dataset.en]]));
+function label(node,f,e=f){
+ labels.set(node,[f,e]);
+ node.textContent=t(f,e)
+}
+function translate(){
+ document.documentElement.lang=t('fr','en');
+ for(const [node,words] of labels)node.textContent=t(...words);
+ const button=$('#uiLang');
+ button.title=t('Passer en anglais','Switch to French');
+ button.setAttribute('aria-label',button.title);
+ $('#ttl').setAttribute('aria-label',t('Durée personnalisée','Custom duration'));
+ $('#ttl').placeholder=t('12h / 7j','12h / 7d');
+ $('#guests').setAttribute('aria-label',t('Destinataire','Recipient'));
+ const prompt=$('#guests option[value=""]');
+ if(prompt)prompt.text=t('Choisir une invitation','Choose an invitation')
+}
+translate();
 function toast(m){
  const el=$('#toast');el.textContent=m;el.hidden=false;
  clearTimeout(el.timer);el.timer=setTimeout(()=>el.hidden=true,2400)
@@ -736,7 +758,7 @@ async function previewAlbum(){
  const image=$('#cover');
  image.hidden=true;image.removeAttribute('src');
  $('#albumTitle').textContent=name;
- $('#counts').textContent=count==null?'':count+' '+t('éléments','items');
+ label($('#counts'),count==null?'':count+' éléments',count==null?'':count+' items');
  const data=await j('/albums/'+encodeURIComponent(id)+'/preview');
  if($('#album').value!==id)return;
  if(data.cover){
@@ -746,14 +768,15 @@ async function previewAlbum(){
  }
  if(data.photos!=null && data.videos!=null){
    const media=(n,label)=>n+' '+label+(n===1?'':'s');
-   $('#counts').textContent=media(data.photos,'photo')+'  ·  '+media(data.videos,t('vidéo','video'))
+   const counts=video=>media(data.photos,'photo')+'  ·  '+media(data.videos,video);
+   label($('#counts'),counts('vidéo'),counts('video'))
  }
 }
 $('#album').onchange=previewAlbum;
 async function loadAlbums(){
  const a=await j('/albums');
  if(!Array.isArray(a)||!a.length){
-   $('#failure').textContent=a.error||t('Aucun album disponible.','No albums available.');return
+   label($('#failure'),a.error||'Aucun album disponible.',a.error||'No albums available.');return
  }
  $('#album').innerHTML=a.map(x=>`<option value="${esc(x[2])}">${esc(x[0])} · ${esc(x[1]??'?')}</option>`).join('');
  albums=a;previewAlbum();$('#create').disabled=false;
@@ -765,20 +788,26 @@ function pill(d){
  $('#pilltxt').textContent=ok?t('Tunnel connecté','Tunnel connected'):t('Tunnel à vérifier','Check tunnel');
  $('#health').textContent='WireGuard '+(d.tunnel||'—')+' · '+(x.status||'—')+' · '+(d.ratelimit_15m??'—')+t(' limites atteintes / 15 min',' rate-limit hits / 15 min');
 }
-let shareRevision=0;
+let shareRevision=0,lastShares,lastStats;
 async function loadShares(){
  const revision=++shareRevision;
  const d=await j('/shares');
  if(revision!==shareRevision)return;
+ lastShares=d;drawShares(d,true)
+}
+function drawShares(d,syncInvitations=false){
  pill(d);
  const box=$('#shares');
  if(d.error||!Array.isArray(d.shares)){
    box.textContent=d.error||t('Indisponible','Unavailable');$('#count').textContent='—';return
  }
- const active=new Set(d.shares.map(s=>s.key));
  const duplicates=duplicateKeys(d.shares);
- pruneInvitations(key=>!active.has(key));
- updateLabels(duplicates);
+ // A language change may redraw an older list while a new share is being created.
+ if(syncInvitations){
+   const active=new Set(d.shares.map(s=>s.key));
+   pruneInvitations(key=>!active.has(key));
+   updateLabels(duplicates)
+ }
  $('#count').textContent=d.shares.length;
  if(!d.shares.length){box.innerHTML=`<div class="empty">${t('Aucun partage actif.','No active shares.')}</div>`;return}
  const metrics=[['opens',t('Ouvertures','Opens')],['downloads',t('Téléchargements','Downloads')],['visitors',t('Visiteurs','Visitors')]];
@@ -794,7 +823,10 @@ async function loadShares(){
  })
 }
 async function loadStats(){
- const a=await j('/stats'),box=$('#stats');
+ lastStats=await j('/stats');drawStats(lastStats)
+}
+function drawStats(a){
+ const box=$('#stats');
  if(!Array.isArray(a)){box.textContent=a.error||t('Indisponible','Unavailable');return}
  if(!a.length){box.innerHTML=`<div class=empty>${t('Aucune activité enregistrée.','No activity recorded yet.')}</div>`;return}
  const metrics=[['shares',t('Partages','Shares')],['opens',t('Ouvertures','Opens')],['views',t('Vues','Photo views')],['downloads',t('Téléchargements','Downloads')],['visitors',t('Visiteurs','Visitors')]];
@@ -896,10 +928,7 @@ async function loadQR(d){
  const combined=$('#unlock').checked;
  const data={key:d.key};
  if(combined)data.password=d.password;
- $('#qrStatus').textContent=t('Création du QR code…','Creating QR code…');
- $('#modeHint').textContent=combined?
-   t('Toute personne qui scanne ce code peut ouvrir l’album.','Anyone scanning this code can open the album.'):
-   t('Ce QR code contient uniquement le lien. Transmets le mot de passe séparément.','This QR code contains only the link. Send the password separately.');
+ label($('#qrStatus'),'Création du QR code…','Creating QR code…');
  $('#qrPassword').hidden=combined;
  $('#qrPassword').onclick=async()=>{
    try{await navigator.clipboard.writeText(d.password);toast(t('Mot de passe copié','Password copied'))}
@@ -912,17 +941,17 @@ async function loadQR(d){
    loadShares();return
  }
  if(result.unavailable){
-   $('#qrStatus').textContent=t('Immich indisponible. Réessaie dans un instant.','Immich unavailable. Try again shortly.');return
+   label($('#qrStatus'),'Immich indisponible. Réessaie dans un instant.','Immich unavailable. Try again shortly.');return
  }
  if(!result.image){
-   $('#qrStatus').textContent=t('QR code indisponible. Vérifie qrencode ou copie le lien.','QR unavailable. Check qrencode or copy the link.');return
+   label($('#qrStatus'),'QR code indisponible. Vérifie qrencode ou copie le lien.','QR unavailable. Check qrencode or copy the link.');return
  }
- $('#qrStatus').textContent='';
+ label($('#qrStatus'),'');
  $('#qrImage').src=result.image;$('#qrImage').hidden=false;
  $('#downloadQR').href=result.image;$('#downloadQR').hidden=false
 }
-function render(){
- resetQR();
+function render(keepQR=false){
+ if(!keepQR)resetQR();
  const qr=$('#qrMode').checked;
  const d=invitations.get(guests.value),one=$('#one').checked;
  $('#qrPanel').hidden=!d||!qr;$('#textPanel').hidden=!d||qr;
@@ -949,8 +978,14 @@ function render(){
  if(qr){
    const end=new Date(d.expiresAt).toLocaleString(fr?'fr-FR':'en-GB',{dateStyle:'medium',timeStyle:'short'});
    $('#access').textContent+=t(' · Expire le ',' · Expires ')+end;
-   loadQR(d);return
+   const combined=$('#unlock').checked;
+   $('#modeHint').textContent=combined?
+     t('Toute personne qui scanne ce code peut ouvrir l’album.','Anyone scanning this code can open the album.'):
+     t('Ce QR code contient uniquement le lien. Transmets le mot de passe séparément.','This QR code contains only the link. Send the password separately.');
+   if(!keepQR)loadQR(d);
+   return
  }
+ $('#text').lang=$('#secret').lang=d.lang;
  const url=document.createElement('span');url.className='url';url.textContent=d.link;
  const message=one?d.combinedInvitation:d.invitation;
  const at=message.indexOf(d.link);
@@ -972,7 +1007,7 @@ guests.onchange=()=>{
  guests.querySelector('option[value=""]')?.remove();
  resetUnlock()
 };
-$('#unlock').onchange=render;
+$('#unlock').onchange=()=>render();
 function notePlaceholder(){
  $('#note').placeholder=$('#lang').value==='fr'?'Salut ! Voici le lien vers l’album photo 📷':'Hi! Here’s the photo album 📷'
 }
@@ -988,30 +1023,32 @@ $('#duration').onchange=()=>{$('#custom').hidden=$('#duration').value!=='custom'
 $('#form').onsubmit=async event=>{
  event.preventDefault();
  const names=$('#for').value.split(',').map(s=>s.trim());
- const failure=$('#failure');failure.textContent='';
+ const failure=$('#failure');label(failure,'');
  if(names.some(n=>n.length>80)||names.length>1&&(names.includes('')||new Set(names.map(n=>n.toLowerCase())).size!==names.length)){
-   failure.textContent=t('Utilise des noms différents de 80 caractères maximum, séparés par des virgules.','Use distinct names of up to 80 characters, separated by commas.');return
+   label(failure,'Utilise des noms différents de 80 caractères maximum, séparés par des virgules.','Use distinct names of up to 80 characters, separated by commas.');return
  }
  const note=$('#note').value.trim();
  const duration=$('#duration').value;
  const body={album:$('#album').value,ttl:duration==='custom'?$('#ttl').value.trim():duration,lang:$('#lang').value};
- if(!body.album){failure.textContent=t('Choisis un album.','Choose an album first.');return}
- if(!/^[1-9][0-9]*[hdj]$/.test(body.ttl)){failure.textContent=t('Indique une durée, par exemple 12h ou 7j.','Enter a duration such as 12h or 7d.');return}
+ if(!body.album){label(failure,'Choisis un album.','Choose an album first.');return}
+ if(!/^[1-9][0-9]*[hdj]$/.test(body.ttl)){label(failure,'Indique une durée, par exemple 12h ou 7j.','Enter a duration such as 12h or 7d.');return}
  if($('#downloads').value!=='default')body.allowDownload=$('#downloads').value==='on';
  const b=$('#create span');$('#album').disabled=true;$('#fields').disabled=true;$('#clear').disabled=true;
  try{
    for(const [i,name] of names.entries()){
-     b.textContent=t('Création ','Creating ')+(i+1)+' / '+names.length;
+     const progress=(i+1)+' / '+names.length;
+     label(b,'Création '+progress,'Creating '+progress);
      const d=await j('/shares/open',{method:'POST',headers:{'Content-Type':'application/json','X-PS':'1'},body:JSON.stringify({...body,for:name})});
      if(!d.invitation){
-       failure.textContent=(name?name+' — ':'')+(d.message||d.error||t('Vérifie les partages actifs.','Check active shares.'));
+       const reason=text=>(name?name+' — ':'')+(d.message||d.error||text);
+       label(failure,reason('Vérifie les partages actifs.'),reason('Check active shares.'));
        $('#for').value=names.slice(i).join(', ');return
      }
-     showInvitation(name,{...d,note})
+     showInvitation(name,{...d,note,lang:body.lang})
    }
    $('#for').value='';$('#note').value='';
    if(matchMedia('(max-width: 800px)').matches)$('#preview').scrollIntoView({block:'start'})
- }finally{$('#album').disabled=false;$('#fields').disabled=false;$('#clear').disabled=false;b.textContent=t('Créer le partage','Create share');loadShares()}
+ }finally{$('#album').disabled=false;$('#fields').disabled=false;$('#clear').disabled=false;label(b,'Créer le partage','Create share');loadShares()}
 };
 function tab(stats){
  $('#sharing').hidden=stats;$('#activity').hidden=!stats;
@@ -1031,6 +1068,15 @@ $('#preview').addEventListener('click',event=>{
    event.preventDefault();event.stopPropagation();expireInvitations()
  }
 },true);
+$('#uiLang').onclick=()=>{
+ fr=!fr;
+ translate();
+ try{localStorage.setItem(languageKey,document.documentElement.lang)}catch{}
+ $('#toast').hidden=true;
+ if(lastShares)drawShares(lastShares);
+ if(lastStats)drawStats(lastStats);
+ render(true)
+};
 render();loadAlbums();refresh();setInterval(refresh,15000);
 """
 
@@ -1044,7 +1090,8 @@ body{margin:0;color:var(--ink);background:var(--bg);font:15px/1.48 -apple-system
 .wrap{width:min(1080px,92%);margin:auto}
 header{background:white;border-bottom:1px solid var(--line)}
 .bar,.brand,nav,.line,.status summary,button{display:flex;align-items:center}
-.bar{min-height:74px;gap:50px}
+.bar{min-height:74px;gap:24px}
+.bar nav{margin-left:26px}
 .brand{font-size:21px;font-weight:720;letter-spacing:-.9px;white-space:nowrap;gap:10px}
 .brand span{color:var(--blue)}
 .brand svg{height:36px;width:36px}
@@ -1059,6 +1106,10 @@ svg{display:block;flex-shrink:0}
 nav button{height:100%;border-bottom:3px solid transparent;padding:4px 3px 0;color:var(--sub)}
 nav [aria-pressed=true]{color:var(--blue);border-color:currentColor}
 .status{position:relative;margin-left:auto}
+#uiLang{height:36px;padding:0 10px;gap:7px;border:1px solid var(--line);border-radius:10px;font-size:13px}
+#uiLang:hover{background:var(--pale)}
+#uiLang svg{width:21px;border-radius:3px;box-shadow:0 0 0 1px #17243f12}
+html[lang=fr] #uiLang .en,html[lang=en] #uiLang .fr{display:none}
 summary{list-style:none}summary::-webkit-details-marker{display:none}
 .status summary{gap:8px;font-size:13px;font-weight:550;color:var(--sub)}
 .status summary:before{content:"";width:7px;height:7px;border-radius:50%;background:#df8722;box-shadow:0 0 0 4px #fff3df}
@@ -1135,10 +1186,11 @@ td.metric span,.expires span{display:none}
 .close:hover{background:#fff1f4;color:#952537}
 #toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:var(--ink);color:white;box-shadow:0 4px 24px #17243f33;padding:12px 18px;border-radius:12px;width:max-content;max-width:95%;pointer-events:none}
 @media(max-width:970px){
- .wrap{width:94%}.bar{gap:28px}.pad{padding:22px}.columns{gap:16px}th,td{padding:12px 8px}
+ .wrap{width:94%}.bar{gap:18px}.bar nav{margin-left:10px}.pad{padding:22px}.columns{gap:16px}th,td{padding:12px 8px}
 }
 @media(max-width:800px){
  .wrap{width:min(92%,560px)}.bar{flex-wrap:wrap;gap:0;min-height:0;padding-top:16px}
+ .bar nav{margin-left:0}#uiLang{margin-left:16px;height:40px}
  .brand{font-size:19px;gap:7px}.brand svg{width:30px;height:30px}
  .status summary{font-size:12px}nav{width:100%;order:3;gap:20px;margin-top:5px;height:46px}
  main.wrap{padding-top:23px}h1{margin-bottom:16px}
@@ -1156,6 +1208,13 @@ td.metric span,.expires span{display:none}
  td.metric span,.expires span{display:block;font-size:11px;color:var(--sub);font-weight:450}
  .expires{grid-column:span 2}.close{min-height:40px}
 }
+@media(max-width:460px){
+ .bar{display:grid;grid-template-columns:1fr auto}
+ #uiLang{grid-area:1/2;justify-self:end}
+ .status{grid-area:2/2}
+ #health{max-width:90vw;white-space:normal;width:max-content}
+}
+@media(max-width:360px){.grid{grid-template-columns:1fr}nav{gap:12px}}
 @media(max-width:390px){.pad{padding:16px}.segment svg{display:none}.grid label{font-size:13px}.status summary:after{display:none}}
 
 main.wrap{padding-top:22px}
@@ -1196,6 +1255,11 @@ textarea:focus{outline:2px solid var(--blue)}
 <div>Immich <span>Share</span></div></div>
 <nav><button id="shareTab" aria-pressed="true" data-en="Sharing">Partages</button><button id="statsTab" aria-pressed="false" data-en="Statistics">Statistiques</button></nav>
 <details class="status" id="pill"><summary><span id="pilltxt">WireGuard</span></summary><div id="health"></div></details>
+<button id="uiLang" type="button" aria-label="Passer en anglais">
+<svg class="fr" viewBox="0 0 24 16" aria-hidden="true"><path fill="#002395" d="M0 0h8v16H0z"/><path fill="#fff" d="M8 0h8v16H8z"/><path fill="#ed2939" d="M16 0h8v16h-8z"/></svg>
+<svg class="en" viewBox="0 0 24 16" aria-hidden="true"><rect width="24" height="16" fill="#012169"/><path stroke="#fff" stroke-width="3.5" d="m0 0 24 16M0 16 24 0"/><path stroke="#c8102e" stroke-width="1.5" d="m0 0 24 16M0 16 24 0"/><path stroke="#fff" stroke-width="6" d="M12 0v16M0 8h24"/><path stroke="#c8102e" stroke-width="3.5" d="M12 0v16M0 8h24"/></svg>
+<span data-en="EN">FR</span>
+</button>
 </div></header>
 <main class="wrap">
 <section id="sharing">
@@ -1248,7 +1312,7 @@ textarea:focus{outline:2px solid var(--blue)}
 <option value="3d" data-en="3 days">3 jours</option><option value="7d" data-en="7 days">7 jours</option>
 <option value="14d" data-en="14 days">14 jours</option><option value="30d" data-en="30 days">30 jours</option>
 <option value="custom" data-en="Custom">Autre durée</option></select></div>
-<div id="custom" hidden><input id="ttl" aria-label="Duration" placeholder="12h / 7d"></div></div>
+<div id="custom" hidden><input id="ttl" aria-label="Durée personnalisée" placeholder="12h / 7j"></div></div>
 <div><label for="lang" data-en="Message language">Langue du message</label><div class="control"><select id="lang"><option value="fr">Français</option><option value="en">English</option></select></div></div>
 </div>
 <div><label for="downloads" data-en="Downloads">Téléchargements</label><div class="control"><select id="downloads">
@@ -1271,7 +1335,7 @@ textarea:focus{outline:2px solid var(--blue)}
 <p id="inactive" role="status" class="hint" hidden data-en="This share has expired or been closed.">Ce partage a expiré ou a été fermé.</p>
 <div id="placeholder"><h3 data-en="Your invitation will appear here">Ton invitation apparaîtra ici</h3><p id="example"></p></div>
 <div id="prepared" hidden>
-<div class="control"><select id="guests" aria-label="Destinataire / Recipient"></select></div><p id="access"></p>
+<div class="control"><select id="guests" aria-label="Destinataire"></select></div><p id="access"></p>
 <div id="qrPanel" hidden>
 <div id="qrBox"><img id="qrImage" alt="QR code" hidden><span id="qrStatus" role="status"></span></div>
 <label class="qrChoice"><input type="checkbox" id="unlock"><span data-en="Include password in QR code">Inclure le mot de passe dans le QR code</span></label>

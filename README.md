@@ -64,14 +64,18 @@ create a new one. See [text export and batch sharing](SETUP.md#copy-and-export-i
 
 ### Use the private web console
 
+The console starts in your browser’s language (French or English). Click the
+flag in the top right to switch between **FR** and **EN**. The browser remembers
+your choice. Switching keeps your draft and invitations intact, including
+the QR code. **Message language** controls the text your guests receive.
+
 1. Select **Change album**, then choose **7 days** and a download policy.
-2. Enter names separated by commas. Choose the language, optionally
+2. Enter names separated by commas. Choose the message language, optionally
    write a personal greeting, then click **Create share**.
 3. Choose a guest in **Invitation** and switch between **One message** and
    **Two messages**, or choose **QR code**. You can switch formats
    without creating another share.
-   Review the preview before copying. The console follows the browser
-   language (French or English).
+   Review the preview before copying.
 4. Under **Active shares**, check the time remaining or click **Close** to revoke one link.
    If a name and album appear more than once, match the short reference in the
    invitation picker to the one beside the guest in **Active shares**.

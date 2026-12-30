@@ -21,7 +21,13 @@ def exercise(browser, fixture, width, height):
     mod.S.immich.list_albums = lambda: [album]
     mod.S.immich.list_links = lambda: links
     mod._preview_request = lambda *args: None
-    mod.cli.render_qr = lambda *args, **kwargs: b"mock"
+    qr_requests = []
+
+    def render_qr(*args, **kwargs):
+        qr_requests.append(True)
+        return b"mock"
+
+    mod.cli.render_qr = render_qr
 
     def run(args):
         assert args[0] == "open"
@@ -48,9 +54,22 @@ def exercise(browser, fixture, width, height):
     page.clock.install()
     page.goto(f"http://127.0.0.1:{fixture['SERVER'].server_port}/")
     field = page.locator
+    switch = field("#uiLang")
+    expect(field("#placeholder h3")).to_have_text("Ton invitation apparaîtra ici")
+    switch.press("Enter")
+    expect(field("html")).to_have_attribute("lang", "en")
+    expect(field("#placeholder h3")).to_have_text("Your invitation will appear here")
+    page.reload()
+    expect(field("#shareTab")).to_have_text("Sharing")
+    expect(field("#lang")).to_have_value("fr")
+    switch.click()
+    expect(field("html")).to_have_attribute("lang", "fr")
     page.fill("#for", "Marie, marie")
     page.click("#create")
     expect(field("#failure")).not_to_be_empty()
+    switch.click()
+    expect(field("#failure")).to_contain_text("Use distinct names")
+    switch.click()
     assert not links
 
     for index, access in enumerate(("off", "on"), start=1):
@@ -71,6 +90,23 @@ def exercise(browser, fixture, width, height):
             "Téléchargements autorisés" if link["allowDownload"] else "Consultation seule"
         )
 
+    # Changing the UI must not change the message, selection or draft.
+    page.select_option("#lang", "en")
+    page.fill("#note", "Private draft")
+    message = field("#text").text_content()
+    secret = field("#secret").text_content()
+    switch.click()
+    expect(field("#access")).to_have_text("Downloads allowed")
+    expect(field("#shares .close").first).to_have_text("Close")
+    expect(field("#guests")).to_have_value(links[1]["key"])
+    expect(field("#text")).to_have_attribute("lang", "fr")
+    assert field("#text").text_content() == message
+    assert field("#secret").text_content() == secret
+    switch.click()
+    expect(field("#lang")).to_have_value("en")
+    expect(field("#note")).to_have_value("Private draft")
+    assert page.evaluate("Object.values(localStorage)") == ["fr"]
+
     # Do not destroy one-time passwords on a transient upstream failure.
     mod.S.immich.list_links = lambda: None
     page.clock.fast_forward(16000)
@@ -80,6 +116,15 @@ def exercise(browser, fixture, width, height):
     page.locator("label:has(#qrMode)").click()
     page.check("#unlock")
     expect(field("#downloadQR")).to_be_visible()
+
+    calls = len(qr_requests)
+    qr = field("#qrImage").get_attribute("src")
+    switch.click()
+    expect(field("#unlock")).to_be_checked()
+    expect(field("#downloadQR")).to_have_text("Download PNG")
+    expect(field("#downloadQR")).to_have_attribute("href", qr)
+
+    assert len(qr_requests) == calls
 
     # Revocation elsewhere must clear the QR without switching to the first guest.
     links.pop()
@@ -91,6 +136,9 @@ def exercise(browser, fixture, width, height):
     expect(field("#downloadQR")).to_be_hidden()
     assert not field("#qrImage").get_attribute("src")
     assert not field("#downloadQR").get_attribute("href")
+    expect(field("#guests option:checked")).to_have_text("Choose an invitation")
+    switch.click()
+    expect(field("#guests option:checked")).to_have_text("Choisir une invitation")
     page.select_option("#guests", links[0]["key"])
     page.locator("label:has(#two)").click()
     expect(field("#secret")).to_contain_text(links[0]["password"])
@@ -102,6 +150,12 @@ def exercise(browser, fixture, width, height):
     expect(field("#prepared")).to_be_hidden()
     expect(field("#text")).to_be_empty()
     expect(field("#secret")).to_be_empty()
+    # A blocked preference store must not prevent use of the console.
+    page.add_init_script("Object.defineProperty(window, 'localStorage', {get(){throw Error()}})")
+    page.reload()
+    expect(field("#shareTab")).to_have_text("Partages")
+    switch.click()
+    expect(field("#shareTab")).to_have_text("Sharing")
     assert not errors, errors
     page.close()
     print(f"Invitation checks passed at {width} × {height}")
