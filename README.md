@@ -73,6 +73,13 @@ create a new one. See [text export and batch sharing](SETUP.md#copy-and-export-i
    Review the preview before copying. The console follows the browser
    language (French or English).
 4. Under **Active shares**, check the time remaining or click **Close** to revoke one link.
+   If a name and album appear more than once, match the short reference in the
+   invitation picker to the one beside the guest in **Active shares**.
+
+The console removes expired invitations. If you close a link elsewhere, the
+next successful refresh removes its message and QR code. The console checks
+every 15 seconds and when you return to the tab. Select another guest to
+continue. Previously copied messages and downloaded PNGs stay on your device.
 
 Anyone with the link and its password can return until expiry or revocation.
 Recipient names are labels. They do not verify identity. Keep the scheduled

@@ -348,10 +348,14 @@ def _iphash(ip):
 def _immich_shares():
     """Active links as shown by the console. May raise SystemExit via die()."""
     out, now = [], datetime.now(timezone.utc)
-    for link in S.immich.list_links() or []:
+    links = S.immich.list_links()
+    if not isinstance(links, list):
+        # A failed poll must not discard the only copy of an invitation.
+        raise ValueError("invalid Immich share list")
+    for link in links:
         exp = link.get("expiresAt")
         expd = datetime.fromisoformat(exp.replace("Z", "+00:00")) if exp else None
-        if expd is not None and expd < now:
+        if expd is not None and expd <= now:
             continue
         key = link.get("key", "")
         if not isinstance(key, str) or not KEY_RE.match(key):
@@ -359,6 +363,8 @@ def _immich_shares():
         out.append(
             {
                 "key": key,
+                "ref": _share_ref(key)[:8].upper(),
+                "allowDownload": link.get("allowDownload"),
                 "for": link.get("description") or "",
                 "album": (link.get("album") or {}).get("albumName", ""),
                 "expires_in": _time_left(expd - now) if expd else "∞",
@@ -759,22 +765,33 @@ function pill(d){
  $('#pilltxt').textContent=ok?t('Tunnel connecté','Tunnel connected'):t('Tunnel à vérifier','Check tunnel');
  $('#health').textContent='WireGuard '+(d.tunnel||'—')+' · '+(x.status||'—')+' · '+(d.ratelimit_15m??'—')+t(' limites atteintes / 15 min',' rate-limit hits / 15 min');
 }
+let shareRevision=0;
 async function loadShares(){
- const d=await j('/shares');pill(d);
+ const revision=++shareRevision;
+ const d=await j('/shares');
+ if(revision!==shareRevision)return;
+ pill(d);
  const box=$('#shares');
  if(d.error||!Array.isArray(d.shares)){
    box.textContent=d.error||t('Indisponible','Unavailable');$('#count').textContent='—';return
  }
+ const active=new Set(d.shares.map(s=>s.key));
+ const duplicates=duplicateKeys(d.shares);
+ pruneInvitations(key=>!active.has(key));
+ updateLabels(duplicates);
  $('#count').textContent=d.shares.length;
  if(!d.shares.length){box.innerHTML=`<div class="empty">${t('Aucun partage actif.','No active shares.')}</div>`;return}
  const metrics=[['opens',t('Ouvertures','Opens')],['downloads',t('Téléchargements','Downloads')],['visitors',t('Visiteurs','Visitors')]];
  box.innerHTML=`<table><thead><tr><th>${t('Destinataire','Recipient')}</th><th>Album</th>
  ${metrics.map(([,label])=>`<th>${label}</th>`).join('')}<th>${t('Expire dans','Expires in')}</th><th></th></tr></thead><tbody>`+
- d.shares.map(s=>`<tr><td class="person"><strong>${esc(s.for||'—')}</strong></td><td class="albumName">${esc(s.album)}</td>
+ d.shares.map(s=>`<tr><td class="person"><strong>${esc(s.for||'—')}</strong>${duplicates.has(s.key)?`<small>#${esc(s.ref)}${s.allowDownload==null?'':' · '+accessLabel(s)}</small>`:''}</td><td class="albumName">${esc(s.album)}</td>
  ${metrics.map(([key,label])=>`<td class="metric"><span>${label}</span>${esc(s[key])}</td>`).join('')}
  <td class="expires"><span>${t('Expire dans','Expires in')} </span>${esc(fr?s.expires_in.replace(' d',' j'):s.expires_in)}</td>
  <td class="end"><button class="close" data-k="${esc(s.key)}">${t('Fermer','Close')}</button></td></tr>`).join('')+'</tbody></table>';
- box.querySelectorAll('.close').forEach(b=>b.onclick=()=>closeShare(b.dataset.k))
+ box.querySelectorAll('.close').forEach((b,i)=>{
+   const share=d.shares[i];
+   b.onclick=()=>closeShare(share.key,guestLabel(share,duplicates))
+ })
 }
 async function loadStats(){
  const a=await j('/stats'),box=$('#stats');
@@ -784,13 +801,11 @@ async function loadStats(){
  box.innerHTML=`<table><thead><tr><th>Album</th>${metrics.map(([,label])=>`<th>${label}</th>`).join('')}</tr></thead><tbody>`+
  a.map(s=>`<tr><td class="albumName">${esc(s.album)}</td>${metrics.map(([key,label])=>`<td class="metric"><span>${label}</span>${esc(s[key])}</td>`).join('')}</tr>`).join('')+'</tbody></table>'
 }
-async function closeShare(k){
- if(!confirm(t('Fermer ce partage et désactiver son lien ?','Close this share and disable its link?')))return;
+async function closeShare(k,label){
+ if(!confirm(t('Fermer ce partage et désactiver son lien ?','Close this share and disable its link?')+'\n'+label))return;
  const d=await j('/shares/'+encodeURIComponent(k)+'/close',{method:'POST',headers:{'X-PS':'1'}});
  if(d.closed){
-   invitations.delete(k);
-   $('#guests').querySelector('option[value="'+k+'"]')?.remove();
-   resetUnlock();
+   pruneInvitations(key=>key===k);
  }
  toast(d.closed?t('Partage fermé','Share closed'):d.message||d.error);loadShares()
 }
@@ -803,11 +818,71 @@ async function copyText(node){
 }
 const invitations=new Map();
 const guests=$('#guests');
-function showInvitation(name,d){
- invitations.set(d.key,d);
- guests.add(new Option([name,d.album].filter(Boolean).join(' · '),d.key),0);
- guests.selectedIndex=0;
+function accessLabel(d){
+ return d.allowDownload?t('Téléchargements autorisés','Downloads allowed'):t('Consultation seule','View only')
+}
+function guestName(d){return [d.for,d.album].filter(Boolean).join(' · ')||'—'}
+function duplicateKeys(shares){
+ const seen=new Map(),duplicates=new Set();
+ for(const s of shares){
+   const label=guestName(s).normalize().trim().replace(/\s+/g,' ').toLowerCase();
+   if(seen.has(label)){duplicates.add(seen.get(label));duplicates.add(s.key)}
+   seen.set(label,s.key)
+ }
+ return duplicates
+}
+function guestLabel(d,duplicates){
+ return (duplicates.has(d.key)?'#'+d.ref+' · ':'')+guestName(d)
+}
+function updateLabels(duplicates){
+ for(const option of guests.options){
+   const d=invitations.get(option.value);
+   if(!d)continue;
+   const label=guestLabel(d,duplicates);
+   if(option.text!==label)option.text=label
+ }
+}
+let expiryTimer;
+function scheduleExpiry(){
+ clearTimeout(expiryTimer);
+ let next=Infinity;
+ for(const d of invitations.values())next=Math.min(next,Date.parse(d.expiresAt));
+ if(Number.isFinite(next))expiryTimer=setTimeout(expireInvitations,Math.min(next-Date.now()+1,2147483647))
+}
+function expireInvitations(){
+ pruneInvitations((key,d)=>Date.parse(d.expiresAt)<=Date.now());
+ scheduleExpiry()
+}
+function pruneInvitations(remove){
+ const selected=guests.value;
+ const previousSize=invitations.size;
+ for(const option of Array.from(guests.options)){
+   const key=option.value;
+   if(key&&remove(key,invitations.get(key))){
+     invitations.delete(key);option.remove()
+   }
+ }
+ if(previousSize===invitations.size)return;
+ if(!invitations.size)guests.replaceChildren();
+ else if(!selected||invitations.has(selected))return;
+ else{
+   // Never silently switch the copy buttons to another recipient.
+   const prompt=new Option(t('Choisir une invitation','Choose an invitation'),'');
+   prompt.disabled=true;guests.add(prompt,0);guests.value=''
+ }
+ $('#inactive').hidden=false;
  resetUnlock()
+}
+function showInvitation(name,d){
+ // Ignore list responses which started before this share existed.
+ shareRevision++;
+ $('#inactive').hidden=true;
+ guests.querySelector('option[value=""]')?.remove();
+ invitations.set(d.key,{...d,for:name});
+ guests.add(new Option('',d.key),0);
+ guests.selectedIndex=0;
+ updateLabels(duplicateKeys(invitations.values()));
+ resetUnlock();scheduleExpiry()
 }
 let qrRevision=0;
 function resetQR(){
@@ -832,6 +907,13 @@ async function loadQR(d){
  };
  const result=await j('/shares/qr',{method:'POST',headers:{'Content-Type':'application/json','X-PS':'1'},body:JSON.stringify(data)});
  if(revision!==qrRevision)return;
+ if(result.inactive){
+   pruneInvitations(key=>key===d.key);
+   loadShares();return
+ }
+ if(result.unavailable){
+   $('#qrStatus').textContent=t('Immich indisponible. Réessaie dans un instant.','Immich unavailable. Try again shortly.');return
+ }
  if(!result.image){
    $('#qrStatus').textContent=t('QR code indisponible. Vérifie qrencode ou copie le lien.','QR unavailable. Check qrencode or copy the link.');return
  }
@@ -842,12 +924,14 @@ async function loadQR(d){
 function render(){
  resetQR();
  const qr=$('#qrMode').checked;
- $('#qrPanel').hidden=!qr;$('#textPanel').hidden=qr;
  const d=invitations.get(guests.value),one=$('#one').checked;
- $('#preview').classList.toggle('ready',!!d);
- $('#prepared').hidden=!d;
- $('#placeholder').hidden=!!d;
- $('#clear').hidden=!d;
+ $('#qrPanel').hidden=!d||!qr;$('#textPanel').hidden=!d||qr;
+ $('#preview').classList.toggle('ready',invitations.size>0);
+ $('#prepared').hidden=!invitations.size;
+ $('#placeholder').hidden=!!invitations.size;
+ $('#clear').hidden=!invitations.size;
+ $('#access').textContent='';
+ $('#modeHint').hidden=!d&&!!invitations.size;
  $('#second').hidden=one;
  $('#modeHint').textContent=one
   ?t('Toute personne qui reçoit le message peut ouvrir l’album.','Anyone with this message can open the album.')
@@ -861,8 +945,12 @@ function render(){
  $('#text').replaceChildren();$('#secret').replaceChildren();
  $('#copyLink').onclick=null;$('#copyPassword').onclick=null;
  if(!d)return;
- $('#access').textContent=d.allowDownload?t('Téléchargements autorisés','Downloads allowed'):t('Consultation seule','View only');
- if(qr){loadQR(d);return}
+ $('#access').textContent=accessLabel(d);
+ if(qr){
+   const end=new Date(d.expiresAt).toLocaleString(fr?'fr-FR':'en-GB',{dateStyle:'medium',timeStyle:'short'});
+   $('#access').textContent+=t(' · Expire le ',' · Expires ')+end;
+   loadQR(d);return
+ }
  const url=document.createElement('span');url.className='url';url.textContent=d.link;
  const message=one?d.combinedInvitation:d.invitation;
  const at=message.indexOf(d.link);
@@ -879,7 +967,11 @@ function render(){
 $('#copyText').onclick=()=>copyText($('#text'));
 $('#copySecret').onclick=()=>copyText($('#secret'));
 function resetUnlock(){ $('#unlock').checked=false;render() }
-guests.onchange=resetUnlock;
+guests.onchange=()=>{
+ $('#inactive').hidden=true;
+ guests.querySelector('option[value=""]')?.remove();
+ resetUnlock()
+};
 $('#unlock').onchange=render;
 function notePlaceholder(){
  $('#note').placeholder=$('#lang').value==='fr'?'Salut ! Voici le lien vers l’album photo 📷':'Hi! Here’s the photo album 📷'
@@ -889,7 +981,8 @@ notePlaceholder();
 $('#modes').onchange=resetUnlock;
 $('#clear').onclick=()=>{
  if(!confirm(t('Effacer les messages affichés ? Les liens restent actifs. Les mots de passe ne seront plus affichés.','Clear messages? Links stay active. Passwords cannot be retrieved again.')))return;
- guests.replaceChildren();invitations.clear();render()
+ $('#inactive').hidden=true;
+ guests.replaceChildren();invitations.clear();scheduleExpiry();resetUnlock()
 };
 $('#duration').onchange=()=>{$('#custom').hidden=$('#duration').value!=='custom'};
 $('#form').onsubmit=async event=>{
@@ -928,6 +1021,16 @@ function tab(stats){
 $('#shareTab').onclick=()=>tab(false);
 $('#statsTab').onclick=()=>tab(true);
 function refresh(){loadShares();if(!$('#activity').hidden)loadStats()}
+// Timers can be suspended while the tab is in the background.
+document.addEventListener('visibilitychange',()=>{
+ if(!document.hidden){expireInvitations();refresh()}
+});
+$('#preview').addEventListener('click',event=>{
+ const d=invitations.get(guests.value);
+ if(d&&Date.parse(d.expiresAt)<=Date.now()){
+   event.preventDefault();event.stopPropagation();expireInvitations()
+ }
+},true);
 render();loadAlbums();refresh();setInterval(refresh,15000);
 """
 
@@ -1025,6 +1128,7 @@ th,td{padding:12px 15px;border-top:1px solid #e8ebf3}
 th:first-child,td:first-child{padding-left:26px}
 td:last-child{padding-right:26px}
 td.metric,th:nth-child(n+3),#stats th:nth-child(2){text-align:center}
+.person small{display:block;color:var(--sub);margin-top:4px}
 td.metric span,.expires span{display:none}
 .expires{text-align:center;color:var(--sub);white-space:nowrap}
 .close{color:#b03b51;font-size:13px;margin-left:auto;padding:7px 12px;border:1px solid var(--line);border-radius:9px}
@@ -1164,6 +1268,7 @@ textarea:focus{outline:2px solid var(--blue)}
 <label><input type="radio" name="mode" id="two" checked><span><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 16l-3 3V7q0-3 3-3h9q3 0 3 3v5q0 3-3 3H7Z M9 18h8l4 3v-10"/></svg><b data-en="Two messages">Deux messages</b></span></label>
 <label><input type="radio" name="mode" id="qrMode"><span><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 13v4h4v4m-5-1h2m5-7v3h2"/></svg><b data-en="QR code">QR code</b></span></label>
 </fieldset>
+<p id="inactive" role="status" class="hint" hidden data-en="This share has expired or been closed.">Ce partage a expiré ou a été fermé.</p>
 <div id="placeholder"><h3 data-en="Your invitation will appear here">Ton invitation apparaîtra ici</h3><p id="example"></p></div>
 <div id="prepared" hidden>
 <div class="control"><select id="guests" aria-label="Destinataire / Recipient"></select></div><p id="access"></p>
@@ -1267,6 +1372,7 @@ def parse_open_output(stdout):
     album = obj.get("album")
     return {
         "key": key,
+        "ref": _share_ref(key)[:8].upper(),
         "link": link,
         "password": password,
         "expiresAt": expires if isinstance(expires, str) else "",
@@ -1539,6 +1645,12 @@ class H(BaseHTTPRequestHandler):
                 or ("password" in data and not re.fullmatch(r"[a-z0-9]{5}(?:\.[a-z0-9]{5}){3}", password))
             ):
                 return self._json(400, {"error": "invalid QR request"})
+            try:
+                active = any(share["key"] == key for share in _immich_shares())
+            except (SystemExit, Exception):
+                return self._json(502, {"unavailable": True, "error": "Immich unavailable"})
+            if not active:
+                return self._json(410, {"inactive": True})
             url = cli.qr_share_url(f"{S.immich.public_base}/share/{key}", password, bool(password))
             png = cli.render_qr(url, png=True)
             if not png:

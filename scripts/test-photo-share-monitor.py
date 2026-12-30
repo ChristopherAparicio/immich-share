@@ -482,8 +482,54 @@ class TestAlbumPreviewAndQR(MonitorTestCase):
     def post_qr(self, obj, **kwargs):
         return request("POST", "/shares/qr", headers={"X-PS": "1"}, body=json.dumps(obj).encode(), **kwargs)
 
+    def test_qr_rechecks_active_share_before_rendering(self):
+        obj = {"key": "sample_key_1"}
+        with mock.patch.object(mod.cli, "render_qr") as render:
+            for links in ([], [{"key": "sample_key_2"}],
+                          [{**obj, "expiresAt": "2021-01-01T00:00:00Z"}]):
+                mod.S.immich.list_links = lambda: links
+                status, _, result = self.post_qr(obj)
+                self.assertEqual(status, 410)
+                self.assertTrue(json.loads(result)["inactive"])
+            for error in (SystemExit(1), OSError("offline")):
+                with mock.patch.object(mod.S.immich, "list_links", side_effect=error):
+                    status, _, result = self.post_qr(obj)
+                    self.assertEqual(status, 502)
+                    self.assertNotIn("inactive", json.loads(result))
+            render.assert_not_called()
+
+    def test_same_guest_and_album_have_distinct_stable_references(self):
+        links = [
+            {"key": f"sample_key_{i}", "album": {"albumName": "Trip"},
+             "description": "Marie", "allowDownload": bool(i)}
+            for i in range(2)
+        ]
+        mod.S.immich.list_links = lambda: links
+        def snapshot():
+            status, _, data = request("GET", "/shares")
+            self.assertEqual(status, 200)
+            return {row["key"]: row["ref"] for row in json.loads(data)["shares"]}
+        refs = snapshot()
+        self.assertEqual(len(set(refs.values())), 2)
+        links.reverse()
+        self.assertEqual(snapshot(), refs)
+        for link in links:
+            key = link["key"]
+            result = mod.parse_open_output(json.dumps({
+                "key": key, "link": mod.S.immich.public_base + "/share/" + key,
+                "password": "demo", "expiresAt": "2099-01-01T00:00:00Z"
+            }))
+            self.assertEqual(result["ref"], refs[key])
+
+    def test_missing_share_list_is_not_an_empty_snapshot(self):
+        mod.S.immich.list_links = lambda: None
+        status, _, data = request("GET", "/shares")
+        self.assertEqual(status, 502)
+        self.assertIn("error", json.loads(data))
+
     def test_qr_is_private_scoped_and_opt_in(self):
         obj = {"key": "sample_key_1"}
+        mod.S.immich.list_links = lambda: [obj]
         password = "aaaaa.bbbbb.ccccc.ddddd"
         with mock.patch.object(mod.cli, "render_qr", return_value=b"demo") as render:
             self.assertEqual(self.post_qr(obj, auth=False)[0], 401)
