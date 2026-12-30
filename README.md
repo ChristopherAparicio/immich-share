@@ -1,22 +1,115 @@
 # immich-share
 
-**Share photo albums from your self-hosted [Immich](https://immich.app) with anyone — via a simple browser link, without exposing Immich, and without handing your photos to a US or Chinese cloud.**
+**Share an [Immich](https://immich.app) album from your NAS with a password
+and an expiry date. Guests only need a browser.**
 
-`immich-share` is a small layer of Python, configuration, and a web console around existing free software. It turns a cheap, sovereign VPS into a **closed-by-default sharing edge** for your home NAS: a friend gets a link + a password, sees a gallery, downloads, and the door closes on its own when the share expires.
+Choose an album, decide how long it stays available, and send each guest a
+separate link. Guests can browse the gallery without an Immich account and,
+if you allow downloads, save individual photos or download a ZIP.
+You can close any link early without affecting the others.
 
-> **Why this exists.** Your NAS vendor nudges you toward *its* cloud. The easy way to send photos — Google Photos, iCloud, WeTransfer — hands your pictures to foreign infrastructure, at rest, permanently. This project keeps the photo library on **your** NAS, terminates TLS on **your** machines, and routes through a **Swiss** (or wherever you choose) VPS over WireGuard. Only resumable bulk ZIPs are cached temporarily at the edge and deleted automatically.
+Your library stays on the NAS. A VPS you control serves the public gallery
+over a WireGuard tunnel, so you can keep Immich private and leave inbound
+ports on your home router closed. The VPS handles photos in memory and
+temporarily caches ZIP downloads. See the [threat model](#threat-model).
 
----
+**[Set up your server](#quickstart)** · [Share an album](#share-an-album-for-seven-days) · [Collect uploads](#optional-sovereign-upload-drop)
 
-## What it is (and isn't)
+![Private console with an album cover, photo and video counts and two ready-to-copy messages](docs/screenshots/share.png)
 
-| | |
-|---|---|
-| ✅ Share Immich albums by link + password | ❌ Not a second photo library — Immich stays the single source of truth |
-| ✅ Immich is never exposed to the internet | ❌ Not zero-knowledge — the edge sees photos in RAM *during a share* (see [Threat model](#threat-model)) |
-| ✅ Ephemeral edge — only short-lived resumable ZIPs touch disk | ❌ Not a Google Photos replacement — it's a *sharing* tool |
-| ✅ Closed by default — 404 on everything when no share is active | |
-| ✅ Optional password-protected upload invitations into NAS quarantine | ❌ Uploaded files never enter Immich automatically |
+*Demo data and a generated cover. The example links, passwords and QR codes do not open a real album.*
+
+## Share an album for seven days
+
+After [setup](SETUP.md), choose the format that fits how you’ll send the
+invitation. Copy the message blocks into your messaging app. Immich Share
+does not send anything automatically.
+
+**Two messages** · Send the first block via WhatsApp and the second by SMS,
+for example. The first contains the link and expiry. The second contains
+the password.
+
+```sh
+./immich-share open "Summer trip" --ttl 7d --for "Alex" --whatsapp
+```
+
+**One message** · To send everything in one chat, use this command instead.
+The password appears on its own line. Anyone who receives or forwards
+the complete message has everything needed to open the album.
+
+```sh
+./immich-share open "Summer trip" --ttl 7d --for "Alex" --whatsapp-with-password
+```
+
+- Add `--note "Here are our photos from the trip!"` to replace the greeting.
+- Repeat `--for` to create a different link and password for each guest.
+- Add `--lang en` for English. The invitation defaults to French.
+- Use `--no-download` for viewing only. The [sharing settings](#configuration)
+  control downloads and the maximum duration (30 days by default).
+
+### Copy the invitation again
+
+Run `./immich-share list` and take the unique key prefix before the ellipsis
+for an active, managed share with an open portal. Replace `KEY_PREFIX` below.
+
+```sh
+./immich-share message KEY_PREFIX
+./immich-share message KEY_PREFIX | pbcopy   # macOS clipboard
+```
+
+`message` regenerates only the link message, without the password. **Never copy the entire output
+of `open` or `open --json` to a guest.** Both include the password, which
+you can only retrieve at creation. If you lose it, close the share and
+create a new one. See [text export and batch sharing](SETUP.md#copy-and-export-invitations).
+
+### Use the private web console
+
+1. Select **Change album**, then choose **7 days** and a download policy.
+2. Enter names separated by commas. Choose the language, optionally
+   write a personal greeting, then click **Create share**.
+3. Choose a guest in **Invitation** and switch between **One message** and
+   **Two messages**, or choose **QR code**. You can switch formats
+   without creating another share.
+   Review the preview before copying. The console follows the browser
+   language (French or English).
+4. Under **Active shares**, check the time remaining or click **Close** to revoke one link.
+
+Anyone with the link and its password can return until expiry or revocation.
+Recipient names are labels. They do not verify identity. Keep the scheduled
+`sweep` running on one controller to clean up expired shares and close the
+gallery when the last one expires.
+
+The cover and photo/video breakdown are optional. See the
+[private preview settings](SETUP.md#private-album-preview) for the two
+additional Immich permissions and fallback behavior.
+
+### Share by QR code
+
+Open **QR code** in the invitation panel. Show the code on screen or select
+**Download PNG**. By default the code contains only the link. Enable
+**Include password in QR code** for one-scan access. Treat that image as a
+password. QR generation runs locally on the controller using `qrencode`.
+
+![QR code in the private console with the password option off](docs/screenshots/qr-code.png)
+
+[Mobile invitation](docs/screenshots/mobile.png) · [Mobile QR code](docs/screenshots/mobile-qr.png)
+
+From the terminal, choose one of the following commands. Each `open` creates
+a new link. The last command prints a link-only QR for an existing share.
+
+```sh
+./immich-share open "Summer trip" --ttl 7d --for Alex --qr
+./immich-share open "Summer trip" --ttl 7d --for Alex --qr-with-password
+./immich-share message KEY_PREFIX --qr
+```
+
+[Install qrencode](SETUP.md#6-configure-the-cli) on the controller.
+Without it, text sharing still works.
+
+### Receive photos
+
+To receive files from guests, use the separate [upload drop](#optional-sovereign-upload-drop).
+Uploads go into quarantine for local review before import into Immich.
 
 ## Architecture
 
@@ -71,7 +164,7 @@ quarantine service—not Immich, the LAN, or the admin machine. See
 - [WireGuard](https://www.wireguard.com) — the home↔VPS tunnel
 
 **This repo:**
-- `immich-share` — the CLI: `open` / `list` / `adopt` / `sync` / `close` / `sweep` / `doctor`. Creates an Immich share link **and** opens the matching Caddy path + home-side forward, then closes everything on expiry. `open --json` and `list --json` emit machine-readable output (progress goes to stderr) so other tools never parse the human text. `doctor` is read-only and, in separate-controller mode, uses a narrow forced NAS command to certify the deployed trust boundary.
+- `immich-share` — the CLI: `open` / `message` / `list` / `adopt` / `sync` / `close` / `sweep` / `doctor`. Creates an Immich share link **and** opens the matching Caddy path + home-side forward, then closes everything on expiry. `open --json` and `list --json` emit machine-readable output (progress goes to stderr) so other tools never parse the human text. `doctor` is read-only and, in separate-controller mode, uses a narrow forced NAS command to certify the deployed trust boundary.
 - `macmini/photo-share-monitor.py` — an authenticated, rate-limited web console (create/list/close shares, per-album telemetry) + a `/devhub` endpoint for dashboards/alerts. It binds to loopback by default; remote use requires an explicitly acknowledged encrypted private tunnel. Self-contained HTML/CSS/JS, no framework, no external CDN. It drives the CLI through `open --json`/`close` and imports the CLI module for configuration, secrets and the Immich client, so there is one implementation of each. Console API (version 2.1): `/devhub` reports `status` `ok`/`warn`/`error`, a `telemetry` object (`status` `ok`/`stale`/`unknown`, `peers` nullable, `expected_peers`) and the metric `ratelimit_429` (formerly `auth_fail`, which counted Caddy 429s all along); `/shares` answers HTTP 502 with a generic error while Immich is unreachable.
 - `nas/`, `vps/`, `macmini/` — the deployment artifacts (compose, Caddyfile, WireGuard, nginx filter, pf rules).
 - `nas/docker-compose.upload.yml` and `vps/docker-compose.upload.yml` — optional
@@ -86,17 +179,18 @@ quarantine service—not Immich, the LAN, or the admin machine. See
 
 ## Quickstart
 
-Full, reproducible runbook (human- or agent-executable): **[`SETUP.md`](SETUP.md)**.
-Repository-aware coding agents also receive the safety and discovery workflow in
-[`AGENTS.md`](AGENTS.md). Initial infrastructure deployment is intentionally a
-reviewable runbook rather than a one-command installer; the CLI manages shares
-after setup.
+Follow **[SETUP.md](SETUP.md)** for the full installation procedure. You need
+an existing Immich instance, a domain, a VPS and a trusted machine to run
+the controller. The CLI manages shares after installation.
 
-In short:
-1. A cheap VPS + a domain (`A photos.example.com → <VPS_PUBLIC_IP>`).
-2. A WireGuard tunnel your **home** dials out to the VPS (no port-forward).
-3. Caddy + `immich-public-proxy` on the VPS; a filtering nginx on the NAS.
-4. `immich-share open "My Album" --ttl 48h --for "Alex"` → link + generated password.
+1. Point a domain at your VPS.
+2. Set up an outbound WireGuard tunnel from home to the VPS.
+3. Deploy Caddy and `immich-public-proxy` on the VPS and the nginx filter on the NAS.
+4. Configure the controller, complete the [security checks](SETUP.md#7-mandatory-security-validation),
+   then [create your first share](#share-an-album-for-seven-days).
+
+If you use a coding agent for setup, have it read [AGENTS.md](AGENTS.md)
+before making changes.
 
 ### Common sharing workflows
 
@@ -129,9 +223,7 @@ and ports only in ignored deployment copies. Before publishing a change, run
 `python3 scripts/check-public-tree.py` plus a secret scanner against the full
 Git history.
 
-## Threat model (the honest part)
-
-Most tutorials wave security away. This one has a real model — read [`SETUP.md`](SETUP.md) and the inline docs:
+## Threat model
 
 - **The provider *can* technically read RAM and a short-lived ZIP cache during a share window.** We don't pretend otherwise. The window is narrow and the cache is deleted automatically. True zero-knowledge requires a different design (e.g. [Ente](https://ente.io)) with export friction.
 - **A compromised VPS is contained by topology, not by the VPS itself:** filtering nginx (fail-closed) on the trusted side, no route to the LAN, `pf` blocking the admin machine, and a `denied.log` tripwire that pings you on the first probe (it follows the log through the exact `tripwire follow` forced command, so the admin machine holds no NAS shell). On the VPS itself, a compromised IPP container shares no Docker network with the upload guard and its bridge may forward only to the two NAS filter ports (`DOCKER-USER` rules installed by the `vps/containment/` systemd unit, independent of the tunnel's lifecycle and verified by `doctor`); the VPS never relays between WireGuard peers.
@@ -151,7 +243,7 @@ Most tutorials wave security away. This one has a real model — read [`SETUP.md
   operate the two filters. It still cannot request an arbitrary Docker command,
   supply a password, purge data, initialize storage or obtain a general NAS
   shell. Protect and revoke this dedicated key independently.
-- **The real weak point is the link itself** (a friend forwarding it). Hence: always a password, short TTL, and the two-channel rule (link one way, password another).
+- **Forwarding an invitation** can give someone else access. Use a short expiry. Send the password through a separate channel to limit what a forwarded link reveals. Treat a combined message or one-scan QR as a credential.
 - **Uploads accept untrusted bytes.** Extension and media-signature checks,
   quotas and quarantine prevent ordinary abuse and library pollution; they do
   not make a valid but malicious media file harmless. Keep Immich and its media
@@ -160,7 +252,7 @@ Most tutorials wave security away. This one has a real model — read [`SETUP.md
 
 ## Configuration
 
-Copy `config.example.ini` to `~/.config/immich-share/config.ini` and fill it in. Secrets (`config.ini`, `api-key`, `*.key`) are gitignored — **never commit them**. Create a **scoped** Immich API key (shared-links + album read only), never the admin key.
+Copy `config.example.ini` to `~/.config/immich-share/config.ini` and fill it in. Secrets (`config.ini`, `api-key`, `*.key`) are gitignored — **never commit them**. Create a **scoped** Immich API key (shared links and album read, plus optional preview permissions), never the admin key.
 
 ### Immich account scope
 

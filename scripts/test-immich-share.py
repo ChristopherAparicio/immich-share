@@ -272,7 +272,7 @@ class OwnershipTests(unittest.TestCase):
 
     def test_terminal_qr_passes_link_on_stdin_not_process_arguments(self):
         url = "https://photos.example.com/share/secret_share_key"
-        completed = SimpleNamespace(returncode=0, stdout="terminal-qr\n", stderr="")
+        completed = SimpleNamespace(returncode=0, stdout=b"terminal-qr\n", stderr="")
         with mock.patch.object(module.shutil, "which", return_value="/usr/bin/qrencode"):
             with mock.patch.object(module.subprocess, "run", return_value=completed) as run:
                 output = io.StringIO()
@@ -281,7 +281,7 @@ class OwnershipTests(unittest.TestCase):
 
         command = run.call_args.args[0]
         self.assertNotIn(url, command)
-        self.assertEqual(run.call_args.kwargs["input"], url)
+        self.assertEqual(run.call_args.kwargs["input"], url.encode())
         self.assertEqual(output.getvalue(), "terminal-qr\n")
 
     def test_missing_qrencode_does_not_invalidate_share(self):
@@ -683,6 +683,168 @@ class MachineOutputTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def invoke(self, immich, edge, *argv):
+        cfg = configparser.ConfigParser()
+        cfg.read_dict({"sharing": {"managed_state_file": str(self.state.path)}})
+        with mock.patch("sys.argv", ["immich-share", *argv]), \
+                mock.patch.object(module, "load_config", return_value=cfg), \
+                mock.patch.object(module, "Immich", return_value=immich), \
+                mock.patch.object(module, "Edge", return_value=edge):
+            module.main()
+
+    def test_whatsapp_export_is_read_only_and_contains_no_private_fields(self):
+        immich, edge = OpenImmich([]), FakeEdge()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self.invoke(immich, edge, "open", "Private album", "--for", "Private name",
+                        "--whatsapp", "--ttl", "7d", "--json")
+        created = json.loads(out.getvalue())
+        self.assertIn(created["link"], created["message"])
+        self.assertIn("jusqu’au", created["message"])
+        self.assertIn("UTC", created["message"])
+        self.assertNotIn("Private", created["message"])
+        self.assertNotIn(created["link"], created["passwordMessage"])
+        self.assertTrue(created["passwordMessage"].endswith("\n" + created["password"]))
+        self.assertNotIn(created["password"], created["message"] + err.getvalue())
+        self.assertNotIn(created["key"], err.getvalue())
+        saved = self.state.path.read_text()
+        self.assertNotIn(created["password"], saved)
+        self.assertNotIn(created["message"], saved)
+        with mock.patch.object(module.ManagedShares, "_write", side_effect=AssertionError):
+            for lang in ("fr", "en"):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.invoke(immich, edge, "message", created["key"][:10], "--lang", lang)
+                if lang == "fr":
+                    self.assertEqual(out.getvalue(), created["message"] + "\n")
+                else:
+                    self.assertIn("Available until", out.getvalue())
+                    self.assertNotIn(created["password"], out.getvalue())
+        self.assertEqual(edge.reloads, 1)
+
+    def test_existing_share_qr_exports_link_only(self):
+        immich, edge = OpenImmich([]), FakeEdge()
+        with redirect_stdout(io.StringIO()):
+            self.invoke(immich, edge, "open", "Trip")
+        with mock.patch.object(module, "print_terminal_qr", return_value=True) as render:
+            self.invoke(immich, edge, "message", "new_share", "--qr")
+            render.assert_called_once_with("https://photos.example.com/share/new_share_key_1234")
+        self.assertEqual(edge.reloads, 1)
+        self.assertEqual(len(immich.links), 1)
+
+    def test_custom_greeting_is_local_and_never_part_of_qr_or_description(self):
+        immich, edge = OpenImmich([]), FakeEdge()
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.invoke(immich, edge, "open", "Trip", "--whatsapp", "--json",
+                        "--for", "Sam", "--note", "Bonjour Sam !")
+        created = json.loads(out.getvalue())
+        self.assertTrue(created["message"].startswith("Bonjour Sam !\n\n" + created["link"]))
+        self.assertNotIn("Bonjour", self.state.path.read_text())
+        self.assertEqual(immich.links[0]["description"], "Sam")
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.invoke(immich, edge, "open", "Trip", "--whatsapp", "--note", "X" * 501)
+        self.assertEqual(len(immich.links), 1)
+
+    def test_png_encoder_uses_stdin_and_no_files(self):
+        png = b"\x89PNG\r\n\x1a\nmock"
+        url = module.qr_share_url("https://photos.example.com/share/example_key", "p&w", True)
+        with mock.patch.object(module.shutil, "which", return_value="/usr/bin/qrencode"), \
+                mock.patch.object(module.subprocess, "run", return_value=SimpleNamespace(
+                    returncode=0, stdout=png)) as run:
+            self.assertEqual(module.render_qr(url, png=True), png)
+        self.assertEqual(run.call_args.kwargs["input"], url.encode())
+        self.assertEqual(run.call_args.args[0][-2:], ["-o", "-"])
+        self.assertNotIn(url, run.call_args.args[0])
+
+    def test_combined_invitation_keeps_password_out_of_url_and_stderr(self):
+        for language in ("fr", "en"):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                self.invoke(OpenImmich([]), FakeEdge(), "open", "Trip", "--json",
+                            "--whatsapp-with-password", "--lang", language)
+            result = json.loads(out.getvalue())
+            text = result["message"]
+            self.assertIn(result["link"], text.splitlines())
+            self.assertEqual(text.splitlines()[-1], result["password"])
+            self.assertEqual(text.count(result["password"]), 1)
+            self.assertNotIn("passwordMessage", result)
+            self.assertNotIn("séparément", text)
+            self.assertNotIn("separately", text)
+            self.assertNotIn(result["password"], err.getvalue())
+            self.assertNotIn(result["password"], self.state.path.read_text())
+
+    def test_cli_prints_only_selected_format(self):
+        password = "fixed.test.password.only"
+        for flag in ("--whatsapp", "--whatsapp-with-password"):
+            out = io.StringIO()
+            with mock.patch.object(module, "gen_password", return_value=password), redirect_stdout(out):
+                self.invoke(OpenImmich([]), FakeEdge(), "open", "Trip", flag)
+            text = out.getvalue()
+            self.assertEqual(text.count(password), 1)
+            if flag == "--whatsapp":
+                first, second = text.split("── Message 2/2 ──")
+                self.assertNotIn(password, first)
+                self.assertNotIn("https://", second)
+            else:
+                self.assertIn("── WhatsApp ──", text)
+                self.assertNotIn("séparément", text)
+                self.assertNotIn("Two-channel", text)
+
+    def test_conflicting_message_formats_are_rejected_before_publication(self):
+        immich = OpenImmich([])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.invoke(immich, FakeEdge(), "open", "Trip", "--whatsapp", "--whatsapp-with-password")
+        self.assertFalse(immich.links)
+
+    def test_message_rejects_missing_external_ambiguous_expired_and_unpublished(self):
+        active = link("managed_link_1")
+        old = link("managed_old", expired=True)
+        for item in (active, old, link("missing_key")):
+            self.state.add(item)
+        immich = OpenImmich([active, old, link("external_key")])
+        for prefix in ("external", "managed", "managed_old", "managed_link", "missing", ""):
+            out = io.StringIO()
+            with self.subTest(prefix=prefix), redirect_stdout(out), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    self.invoke(immich, FakeEdge(["managed_old.caddy", module.GLOBALS_SNIPPET_NAME]),
+                                "message", prefix)
+                self.assertEqual(out.getvalue(), "")
+        self.assertIn("missing_key", self.state.keys())
+
+    def test_batch_checks_all_labels_and_options_before_open(self):
+        immich = OpenImmich([])
+        for extra in (["--json"], ["--password"], ["--password-file", "file"],
+                      ["--for", " alex "], ["--for", ""]):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    self.invoke(immich, FakeEdge(), "open", "Trip", "--for", "Alex",
+                                "--for", "Sam", *extra)
+        self.assertEqual(immich.links, [])
+
+    def test_batch_reports_independent_credentials_and_stops_on_failure(self):
+        immich, edge = OpenImmich([]), FakeEdge()
+        def create(album, password, expiry, name, allow_download):
+            if name == "Third":
+                module.die("simulated failure")
+            item = link("managed_" + name)
+            immich.links.append(item)
+            return item
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(immich, "create_link", side_effect=create) as calls, \
+                redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit):
+            self.invoke(immich, edge, "open", "Trip", "--whatsapp", "--for", "Alex",
+                        "--for", "Sam", "--for", "Third", "--for", "Fourth")
+        self.assertEqual(calls.call_count, 3)
+        self.assertEqual(self.state.keys(), {"managed_Alex", "managed_Sam"})
+        first, second = [call.args[1] for call in calls.call_args_list[:2]]
+        self.assertNotEqual(first, second)
+        self.assertIn("Stopped after 2", err.getvalue())
+        self.assertEqual(out.getvalue().count(first), 1)
+        self.assertEqual(out.getvalue().count(second), 1)
+        self.assertEqual(out.getvalue().count("Salut !"), 2)
 
     def test_open_json_puts_one_object_on_stdout_and_progress_on_stderr(self):
         immich = OpenImmich([])
