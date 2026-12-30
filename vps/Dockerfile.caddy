@@ -4,12 +4,13 @@ FROM caddy:2.11.9-builder@sha256:3fddbec729442a56b942d4c9eaef1df80893dbf2cf5b867
 # GitHub-hosted runners intermittently receive HTTP/2 stream resets from the
 # Go module proxy and checksum database. This affects build transport only;
 # force the Go client to HTTP/1.1 for a reproducible xcaddy fetch.
-ENV GODEBUG=http2client=0
+ENV GODEBUG=http2client=0 GOTOOLCHAIN=go1.27.5
 # The --replace pins lift transitive Go modules past the versions Trivy flags
 # (HIGH/CRITICAL gate in CI); bump them when the scan turns red.
 RUN xcaddy build \
     --with github.com/mholt/caddy-ratelimit@v0.1.0 \
-    --replace golang.org/x/net=golang.org/x/net@v0.62.0
+    --replace github.com/klauspost/compress=github.com/klauspost/compress@v1.20.2 \
+    --replace golang.org/x/net=golang.org/x/net@v0.64.0
 
 FROM caddy:2.11.9-alpine@sha256:0bbb055bda6793c999bde78b1b5ce3e89f829fb031af2cf50056ea1246559fee
 # curl is unused. Removing it reduces the installed attack surface.

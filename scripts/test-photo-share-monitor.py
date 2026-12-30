@@ -437,6 +437,122 @@ class TestPostValidation(MonitorTestCase):
         self.assertNotIn("rm -rf", body.decode())
 
 
+class TestAlbumPreviewAndQR(MonitorTestCase):
+    album = "4e2eb95f-7d25-4988-9d0d-bfbff996a432"
+    cover = "9bbeead8-5220-45b7-8123-f57c68443e88"
+
+    def test_preview_uses_only_owned_album_cover(self):
+        album = {"id": self.album, "albumThumbnailAssetId": self.cover, "assetCount": 13}
+        with mock.patch.object(mod.S.immich, "list_albums", return_value=[album]), \
+                mock.patch.object(mod, "_preview_request", side_effect=["photo", 11, 2]) as fetch:
+            path = f"/albums/{self.album}/preview"
+            self.assertEqual(request("GET", path, auth=False)[0], 401)
+            self.assertEqual(request("GET", f"/albums/{self.cover}/preview")[0], 404)
+            fetch.assert_not_called()
+            status, headers, body = request("GET", path)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertEqual(json.loads(body), {"total": 13, "photos": 11, "videos": 2, "cover": "photo"})
+            self.assertEqual(fetch.call_args_list, [
+                mock.call(f"/assets/{self.cover}/thumbnail?size=preview"),
+                mock.call("/search/statistics", {"albumIds": [self.album], "type": "IMAGE"}),
+                mock.call("/search/statistics", {"albumIds": [self.album], "type": "VIDEO"}),
+            ])
+
+    def test_optional_permissions_and_mismatched_counts_fall_back_to_total(self):
+        album = {"id": self.album, "albumThumbnailAssetId": "../invalid", "assetCount": 13}
+        with mock.patch.object(mod.S.immich, "list_albums", return_value=[album]):
+            for response in ([None], [14, 220]):
+                with mock.patch.object(mod, "_preview_request", side_effect=response):
+                    self.assertEqual(mod._album_preview(self.album), {"total": 13})
+
+    def test_thumbnail_bounds_and_content_type(self):
+        fake = mock.MagicMock()
+        fake.__enter__.return_value = fake
+        with mock.patch.object(mod.cli.HTTP_OPENER, "open", return_value=fake):
+            fake.headers.get_content_type.return_value = "image/svg+xml"
+            self.assertIsNone(mod._preview_request("/unused"))
+            fake.read.assert_not_called()
+            fake.headers.get_content_type.return_value = "image/jpeg"
+            fake.read.return_value = b"x" * (4 * 1024 * 1024 + 1)
+            self.assertIsNone(mod._preview_request("/unused"))
+            fake.read.return_value = b"demo"
+            self.assertEqual(mod._preview_request("/unused"), "data:image/jpeg;base64,ZGVtbw==")
+
+    def post_qr(self, obj, **kwargs):
+        return request("POST", "/shares/qr", headers={"X-PS": "1"}, body=json.dumps(obj).encode(), **kwargs)
+
+    def test_qr_rechecks_active_share_before_rendering(self):
+        obj = {"key": "sample_key_1"}
+        with mock.patch.object(mod.cli, "render_qr") as render:
+            for links in ([], [{"key": "sample_key_2"}],
+                          [{**obj, "expiresAt": "2021-01-01T00:00:00Z"}]):
+                mod.S.immich.list_links = lambda: links
+                status, _, result = self.post_qr(obj)
+                self.assertEqual(status, 410)
+                self.assertTrue(json.loads(result)["inactive"])
+            for error in (SystemExit(1), OSError("offline")):
+                with mock.patch.object(mod.S.immich, "list_links", side_effect=error):
+                    status, _, result = self.post_qr(obj)
+                    self.assertEqual(status, 502)
+                    self.assertNotIn("inactive", json.loads(result))
+            render.assert_not_called()
+
+    def test_same_guest_and_album_have_distinct_stable_references(self):
+        links = [
+            {"key": f"sample_key_{i}", "album": {"albumName": "Trip"},
+             "description": "Marie", "allowDownload": bool(i)}
+            for i in range(2)
+        ]
+        mod.S.immich.list_links = lambda: links
+        def snapshot():
+            status, _, data = request("GET", "/shares")
+            self.assertEqual(status, 200)
+            return {row["key"]: row["ref"] for row in json.loads(data)["shares"]}
+        refs = snapshot()
+        self.assertEqual(len(set(refs.values())), 2)
+        links.reverse()
+        self.assertEqual(snapshot(), refs)
+        for link in links:
+            key = link["key"]
+            result = mod.parse_open_output(json.dumps({
+                "key": key, "link": mod.S.immich.public_base + "/share/" + key,
+                "password": "demo", "expiresAt": "2099-01-01T00:00:00Z"
+            }))
+            self.assertEqual(result["ref"], refs[key])
+
+    def test_missing_share_list_is_not_an_empty_snapshot(self):
+        mod.S.immich.list_links = lambda: None
+        status, _, data = request("GET", "/shares")
+        self.assertEqual(status, 502)
+        self.assertIn("error", json.loads(data))
+
+    def test_qr_is_private_scoped_and_opt_in(self):
+        obj = {"key": "sample_key_1"}
+        mod.S.immich.list_links = lambda: [obj]
+        password = "aaaaa.bbbbb.ccccc.ddddd"
+        with mock.patch.object(mod.cli, "render_qr", return_value=b"demo") as render:
+            self.assertEqual(self.post_qr(obj, auth=False)[0], 401)
+            self.assertEqual(request("POST", "/shares/qr", body=b"{}")[0], 403)
+            for invalid in ({}, {"key": "../"}, {**obj, "url": "https://example.com"},
+                            {**obj, "password": True}, {**obj, "password": ""}):
+                self.assertEqual(self.post_qr(invalid)[0], 400)
+            render.assert_not_called()
+            status, headers, data = self.post_qr(obj)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertEqual(json.loads(data)["image"], "data:image/png;base64,ZGVtbw==")
+            url = "https://photos.example.com/share/sample_key_1"
+            render.assert_called_once_with(url, png=True)
+            self.assertEqual(self.post_qr({**obj, "password": password})[0], 200)
+            render.assert_called_with(url + "#ipp-password=" + password, png=True)
+            render.return_value = b""
+            with redirect_stderr(io.StringIO()) as log:
+                status, _, data = self.post_qr({**obj, "password": password})
+            self.assertEqual(status, 503)
+            self.assertNotIn(password, log.getvalue() + data.decode())
+
+
 class TestOpenHandler(MonitorTestCase):
     def post_open(self, body):
         return request(
@@ -475,6 +591,15 @@ class TestOpenHandler(MonitorTestCase):
         self.assertEqual(data["link"], payload["link"])
         self.assertEqual(data["password"], payload["password"])
         self.assertEqual(data["album"], "-Leading Dash")
+        self.assertIn("Salut !", data["invitation"])
+        self.assertIn(payload["link"], data["invitation"])
+        self.assertNotIn(payload["password"], data["invitation"])
+        self.assertIn(payload["link"], data["combinedInvitation"].splitlines())
+        self.assertTrue(data["combinedInvitation"].endswith(data["passwordMessage"]))
+        self.assertNotIn("séparément", data["combinedInvitation"])
+        self.assertNotIn(payload["link"], data["passwordMessage"])
+        self.assertIn(payload["password"], data["passwordMessage"])
+        self.assertNotIn("Alex", data["invitation"])
         self.assertEqual(len(calls), 1)
         argv = calls[0]
         self.assertEqual(argv[0], mod.CLI)
@@ -483,6 +608,40 @@ class TestOpenHandler(MonitorTestCase):
         self.assertIn("--ttl=48h", argv)
         self.assertIn("--for=Alex", argv)
         self.assertEqual(argv[-2:], ["--", "-Leading Dash"])
+        self.assertNotIn("--download", argv)
+        self.assertNotIn("--no-download", argv)
+
+        with mock.patch.object(mod.subprocess, "run", run):
+            for enabled in (True, False):
+                status, _, body = self.post_open(
+                    {"album": "A", "lang": "en", "allowDownload": enabled}
+                )
+                self.assertEqual(status, 200)
+                response = json.loads(body)
+                self.assertIn("Available until", response["invitation"])
+                self.assertIn("Album password", response["passwordMessage"])
+                self.assertNotIn("separately", response["combinedInvitation"])
+                self.assertIn("--download" if enabled else "--no-download", calls[-1])
+
+    def test_bad_invitation_options_do_not_create_shares(self):
+        with mock.patch.object(mod, "_run_cli") as run:
+            for opts in ({"lang": "unknown"}, {"allowDownload": "false"}, {"for": "x"*81}):
+                self.assertEqual(self.post_open({"album": "A", **opts})[0], 400)
+            run.assert_not_called()
+
+    def test_invitation_never_copies_a_password_fragment_or_failed_stdout(self):
+        bad = json.dumps({
+            "key": "sample_key",
+            "link": "https://photos.example.com/share/sample_key#ipp-password=private",
+            "password": "private",
+            "expiresAt": "2030-01-01T00:00:00Z",
+        })
+        for code in (0, 1):
+            with mock.patch.object(mod, "_run_cli", return_value=(code, bad, "")), \
+                    redirect_stderr(io.StringIO()) as err:
+                status, _, body = self.post_open({"album": "A"})
+            self.assertEqual(status, 502)
+            self.assertNotIn("private", body.decode() + err.getvalue())
 
     def test_open_rejects_human_output(self):
         human = "  Link     : https://photos.example.com/share/x\n  Password : hunter2-hunter2\n"
@@ -521,6 +680,12 @@ class TestOpenHandler(MonitorTestCase):
 
 
 class TestTelemetry(MonitorTestCase):
+    def test_share_time_left_keeps_the_last_partial_unit(self):
+        self.assertEqual(mod._time_left(mod.timedelta(days=7, seconds=-1)), "7 d")
+        self.assertEqual(mod._time_left(mod.timedelta(hours=50)), "2 d 2 h")
+        self.assertEqual(mod._time_left(mod.timedelta(minutes=65)), "1 h 5 min")
+        self.assertEqual(mod._time_left(mod.timedelta(seconds=1)), "1 min")
+
     def test_unknown_when_never_ingested(self):
         status, _, body = request("GET", "/shares")
         self.assertEqual(status, 200)

@@ -29,7 +29,7 @@ must adjust them when the VPS disk or home upload is smaller.
 The repository currently provides an operations CLI, not an interactive
 installer. Deployment therefore follows this runbook and copies
 `config.example.ini`, `vps/.env.example`, and `nas/.env.example`. The CLI then
-manages shares with `open`, `list`, `adopt`, `sync`, `close`, and `sweep`.
+manages shares with `open`, `message`, `list`, `adopt`, `sync`, `close`, and `sweep`.
 
 The upload-drop deployment is optional and remains disabled until its separate
 Compose overlays are selected, an immutable application image is supplied, a
@@ -881,7 +881,7 @@ option is an acknowledgement, not encryption by itself.
 prompt or `--password-file` points to a private mode-0600 file. Never place a
 password value directly in a command line.
 
-The optional QR modes require the `qrencode` executable in `PATH`; all other
+The optional QR modes in both the CLI and the private console use `qrencode` on the controller. All other
 commands remain dependency-free beyond Python and the controller's existing
 system tools:
 
@@ -903,6 +903,79 @@ not part of the initial HTTP request or the access-log URL. Anyone who obtains
 the combined QR can nevertheless unlock the share, so treat the image as a
 credential and keep the TTL short. A missing or failing `qrencode` never rolls
 back an otherwise valid share.
+
+In the console, select **QR code** after creating the share. Download a PNG
+or display the QR directly. The password checkbox defaults to off and resets
+when you change guests or formats. The private controller renders PNGs locally
+and does not save the image. A downloaded PNG remains on your device.
+On macOS the monitor also looks for `qrencode` in the standard Homebrew
+locations when launchd has a minimal PATH.
+
+Use `./immich-share message KEY_PREFIX --qr` to redisplay a link-only code
+for an active managed share. A one-scan code requires the password available
+at creation. Terminal QR output and `--json` are mutually exclusive.
+
+### Private album preview
+
+The console uses the selected album's thumbnail and the number of items
+returned by Immich. Two independent permissions on the **controller** API key
+enable the richer preview. Neither is required to share albums.
+
+| Optional permission | Used for | Fallback |
+|---|---|---|
+| `asset.view` | Read the preview of the cover selected by Immich. | Built-in landscape illustration |
+| `asset.statistics` | Count images and videos using album-filtered statistics. | Total item count |
+
+These are account-level permissions. In particular, `asset.view` lets the key
+read other previews accessible to the account. Keep the minimal key if that
+scope is unnecessary. The authenticated console accepts an owned album ID,
+selects its cover on the controller, and returns only a bounded image and
+counts. If the category counts do not match the album total, only the total
+is shown. No additional public route, key on the VPS or change to the NAS
+filter is needed.
+
+### Copy and export invitations
+
+```sh
+./immich-share open "Test album" --ttl 7d --for Alex --for Sam --whatsapp
+```
+
+Each guest gets a separate link, generated password and expiry. Use nicknames
+because the labels appear in Immich and the route configuration. The message
+omits the label and album title. With `--whatsapp`, copy the link and password
+blocks separately. Use `--whatsapp-with-password` instead for a single message
+with the password on its own line. Anyone holding that message can open the
+album until expiry or revocation. Add `--lang en` for English or
+use the default French. The controller formats the expiry with its local UTC
+offset on that date.
+
+The personal message replaces the greeting and stays in the browser.
+The CLI accepts `--note "Enjoy the trip!"` with either WhatsApp option or
+the `message` command. Use up to 500 characters. Avoid private information
+in command-line arguments, which can remain in shell history. The note
+is not part of the Immich description, managed registry or QR code.
+
+Multiple `--for` values require distinct names and generated passwords. The CLI
+prints each success immediately. If a later creation fails, check `./immich-share
+list` before retrying only the remaining names. The console also creates one
+share at a time. **Clear messages** discards displayed passwords without revoking
+the links. **Close** revokes a link.
+
+To regenerate only the link message (passwords are not stored), use the unique
+prefix shown by `list`, omitting the ellipsis. Use `message -- KEY_PREFIX`
+if the prefix starts with a dash. The command checks the managed registry,
+Immich expiry and published route. It needs access to both Immich and the VPS.
+Save files outside the repository and keep them private.
+
+```sh
+./immich-share message --lang en KEY_PREFIX
+(umask 077 && set -C && ./immich-share message KEY_PREFIX > "$HOME/invitation.txt")
+```
+
+For automation, `open --json --whatsapp` returns the link text in `message`
+and a separate `passwordMessage`. With `--whatsapp-with-password`, `message`
+contains both the link and the password. Run the command once per guest.
+Protect the **entire JSON object** like a password. No message is sent automatically.
 
 ### Migration from an earlier release
 

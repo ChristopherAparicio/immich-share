@@ -33,8 +33,10 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -346,10 +348,14 @@ def _iphash(ip):
 def _immich_shares():
     """Active links as shown by the console. May raise SystemExit via die()."""
     out, now = [], datetime.now(timezone.utc)
-    for link in S.immich.list_links() or []:
+    links = S.immich.list_links()
+    if not isinstance(links, list):
+        # A failed poll must not discard the only copy of an invitation.
+        raise ValueError("invalid Immich share list")
+    for link in links:
         exp = link.get("expiresAt")
         expd = datetime.fromisoformat(exp.replace("Z", "+00:00")) if exp else None
-        if expd is not None and expd < now:
+        if expd is not None and expd <= now:
             continue
         key = link.get("key", "")
         if not isinstance(key, str) or not KEY_RE.match(key):
@@ -357,9 +363,11 @@ def _immich_shares():
         out.append(
             {
                 "key": key,
+                "ref": _share_ref(key)[:8].upper(),
+                "allowDownload": link.get("allowDownload"),
                 "for": link.get("description") or "",
                 "album": (link.get("album") or {}).get("albumName", ""),
-                "expires_in": _human_delta(expd - now) if expd else "∞",
+                "expires_in": _time_left(expd - now) if expd else "∞",
             }
         )
     return out
@@ -378,6 +386,66 @@ def _albums():
             (str(album.get("albumName", "")), album.get("assetCount"), album_id)
         )
     return sorted(rows)
+
+
+def _preview_request(path, body=None):
+    """Optional Immich data, with redirects refused and no upstream error body logged."""
+    req = urllib.request.Request(
+        S.immich.url + "/api" + path,
+        headers={"x-api-key": S.immich.api_key, "Content-Type": "application/json"},
+        data=json.dumps(body).encode() if body is not None else None,
+    )
+    try:
+        with cli.HTTP_OPENER.open(req, timeout=5) as response:
+            if body is not None:
+                total = json.loads(response.read(4096)).get("total")
+                return total if type(total) is int and total >= 0 else None
+            mime = response.headers.get_content_type()
+            if mime not in {"image/jpeg", "image/png", "image/webp", "image/avif"}:
+                return None
+            limit = 4 * 1024 * 1024
+            image = response.read(limit + 1)
+            if image and len(image) <= limit:
+                return f"data:{mime};base64," + base64.b64encode(image).decode("ascii")
+    except (OSError, ValueError, AttributeError, HTTPException):
+        pass
+    return None
+
+
+def _album_preview(album_id):
+    # Only the thumbnail selected by Immich for an owned album is addressable.
+    album = next((a for a in S.immich.list_albums() if a.get("id") == album_id), None)
+    if not album:
+        return None
+    preview = {}
+    cover = album.get("albumThumbnailAssetId")
+    if isinstance(cover, str) and UUID_RE.fullmatch(cover):
+        preview["cover"] = _preview_request(f"/assets/{cover}/thumbnail?size=preview")
+    total = album.get("assetCount")
+    if type(total) is int and total >= 0:
+        preview["total"] = total
+        counts = {}
+        for kind in ("IMAGE", "VIDEO"):
+            count = _preview_request("/search/statistics", {"albumIds": [album_id], "type": kind})
+            if count is None:
+                break
+            counts[kind] = count
+        # Older servers may ignore filters. Never report a partial or global count.
+        if len(counts) == 2 and sum(counts.values()) == total:
+            preview.update(photos=counts["IMAGE"], videos=counts["VIDEO"])
+    return preview
+
+
+def _time_left(td):
+    """Round up the last displayed unit so a fresh seven-day share reads 7 d."""
+    minutes = -(-td // timedelta(minutes=1))
+    if minutes < 60:
+        return f"{minutes} min"
+    if minutes < 1440:
+        hours, remainder = divmod(minutes, 60)
+        return f"{hours} h" + (f" {remainder} min" if remainder else "")
+    days, hours = divmod((minutes + 59) // 60, 24)
+    return f"{days} d" + (f" {hours} h" if hours else "")
 
 
 def _human_delta(td):
@@ -647,103 +715,647 @@ def _ratelimit_15m(c):
 # ─── HTML console ─────────────────────────────────────────────────
 
 SCRIPT = r"""
-const $=s=>document.querySelector(s),esc=s=>String(s==null?'':s).replace(/[<>&"']/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]));
-function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('show');clearTimeout(t._);t._=setTimeout(()=>t.classList.remove('show'),1900)}
-async function j(u,o){const r=await fetch(u,o);try{return await r.json()}catch(e){return {error:'invalid response'}}}
-async function loadAlbums(){const a=await j('/albums');if(!Array.isArray(a)){toast(a.error||'albums unavailable');return}
- $('#album').innerHTML=a.map(x=>`<option value="${esc(x[2])}">${esc(x[0])} · ${esc(x[1]==null?'?':x[1])}</option>`).join('')}
-function pill(d){const t=d.telemetry||{status:'unknown'};
- const w=t.status!=='ok'||t.peers==null||t.peers<t.expected_peers||d.ratelimit_15m>0;
- $('#pill').firstElementChild.className='dot'+(w?' warn':'');
- const tun=t.status==='ok'?`tunnel ${esc(d.tunnel)}`:`tunnel ${esc(d.tunnel)} (telemetry ${esc(t.status)})`;
- $('#pilltxt').textContent=`${tun} · ${d.ratelimit_15m==null?'?':d.ratelimit_15m} rate-limit hits/15 min`}
-async function loadShares(){const d=await j('/shares');if(d.telemetry)pill(d);
- if(d.error||!Array.isArray(d.shares)){$('#shares').innerHTML=`<div class=empty>${esc(d.error||'unavailable')}</div>`;return}
- if(!d.shares.length){$('#shares').innerHTML='<div class=empty>No active shares — no public attack surface.</div>';return}
- $('#shares').innerHTML=`<table><thead><tr><th>Recipient</th><th>Album</th><th class=n>Opens</th><th class=n>Downloads</th><th class=n>Visitors</th><th class=n>Expires</th><th></th></tr></thead><tbody>`+
-  d.shares.map(s=>`<tr><td><span class=nm>${esc(s.for||'—')}</span></td><td class=mut>${esc(s.album)}</td>
-   <td class=n>${esc(s.opens)}</td><td class=n>${esc(s.downloads)}</td><td class=n>${esc(s.visitors)}</td>
-   <td class="n mut">${esc(s.expires_in)}</td><td class=n><button class=close data-k="${esc(s.key)}">Close</button></td></tr>`).join('')+`</tbody></table>`;
- document.querySelectorAll('.close[data-k]').forEach(b=>b.onclick=()=>closeShare(b.dataset.k))}
-async function loadStats(){const a=await j('/stats');if(!Array.isArray(a)){$('#stats').innerHTML=`<div class=empty>${esc(a.error||'unavailable')}</div>`;return}
- if(!a.length){$('#stats').innerHTML='<div class=empty>No activity recorded yet.</div>';return}
- $('#stats').innerHTML=`<table><thead><tr><th>Album</th><th class=n>Shares</th><th class=n>Opens</th><th class=n>Photo views</th><th class=n>Downloads</th><th class=n>Visitors</th></tr></thead><tbody>`+
-  a.map(r=>`<tr><td class=nm>${esc(r.album)}</td><td class=n>${esc(r.shares)}</td><td class=n>${esc(r.opens)}</td>
-   <td class=n>${esc(r.views)}</td><td class="n big">${esc(r.downloads)}</td><td class=n>${esc(r.visitors)}</td></tr>`).join('')+`</tbody></table>`}
-async function closeShare(k){if(!confirm('Close this share? The link will become unavailable.'))return;
- const d=await j('/shares/'+encodeURIComponent(k)+'/close',{method:'POST',headers:{'X-PS':'1'}});toast(d.message||d.error||'closed');loadShares()}
-$('#create').onclick=async()=>{const b=$('#create');b.disabled=true;b.textContent='…';
- const body={album:$('#album').value,ttl:$('#ttl').value,for:$('#for').value};
- const d=await j('/shares/open',{method:'POST',headers:{'Content-Type':'application/json','X-PS':'1'},body:JSON.stringify(body)});
- b.disabled=false;b.textContent='Create';
- if(d.link){$('#rlink').textContent=d.link;$('#rpw').textContent=d.password;$('#result').classList.add('show');toast('Share created');loadShares()}else toast(d.message||d.error||'error')};
-document.querySelectorAll('.copy').forEach(b=>b.onclick=()=>{navigator.clipboard.writeText($('#'+b.dataset.c).textContent);toast('copied ✓')});
-function refresh(){loadShares();loadStats()}
-loadAlbums();refresh();setInterval(refresh,15000);
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[<>&"']/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;',"'":'&#39;'}[c]));
+const languageKey='immich-share.uiLanguage';
+let fr=navigator.language.startsWith('fr');
+try{
+ const saved=localStorage.getItem(languageKey);
+ if(saved==='fr'||saved==='en')fr=saved==='fr'
+}catch{} // Storage may be disabled.
+const t=(f,e)=>fr?f:e;
+// Keep both translations for labels that change while a request is in flight.
+const labels=new Map(Array.from(document.querySelectorAll('[data-en]'),n=>[n,[n.textContent,n.dataset.en]]));
+function label(node,f,e=f){
+ labels.set(node,[f,e]);
+ node.textContent=t(f,e)
+}
+function translate(){
+ document.documentElement.lang=t('fr','en');
+ for(const [node,words] of labels)node.textContent=t(...words);
+ const button=$('#uiLang');
+ button.title=t('Passer en anglais','Switch to French');
+ button.setAttribute('aria-label',button.title);
+ $('#ttl').setAttribute('aria-label',t('Durée personnalisée','Custom duration'));
+ $('#ttl').placeholder=t('12h / 7j','12h / 7d');
+ $('#guests').setAttribute('aria-label',t('Destinataire','Recipient'));
+ const prompt=$('#guests option[value=""]');
+ if(prompt)prompt.text=t('Choisir une invitation','Choose an invitation')
+}
+translate();
+function toast(m){
+ const el=$('#toast');el.textContent=m;el.hidden=false;
+ clearTimeout(el.timer);el.timer=setTimeout(()=>el.hidden=true,2400)
+}
+async function j(u,o){
+ try{return await (await fetch(u,o)).json()}
+ catch(e){return {error:t('Aucune réponse. Vérifie les partages actifs avant de réessayer.','No response. Check active shares before retrying.')}}
+}
+let albums=[];
+async function previewAlbum(){
+ const id=$('#album').value;
+ const [name,count]=albums.find(a=>a[2]===id);
+ const image=$('#cover');
+ image.hidden=true;image.removeAttribute('src');
+ $('#albumTitle').textContent=name;
+ label($('#counts'),count==null?'':count+' éléments',count==null?'':count+' items');
+ const data=await j('/albums/'+encodeURIComponent(id)+'/preview');
+ if($('#album').value!==id)return;
+ if(data.cover){
+   image.onload=()=>image.hidden=false;
+   image.onerror=()=>image.hidden=true;
+   image.src=data.cover;
+ }
+ if(data.photos!=null && data.videos!=null){
+   const media=(n,label)=>n+' '+label+(n===1?'':'s');
+   const counts=video=>media(data.photos,'photo')+'  ·  '+media(data.videos,video);
+   label($('#counts'),counts('vidéo'),counts('video'))
+ }
+}
+$('#album').onchange=previewAlbum;
+async function loadAlbums(){
+ const a=await j('/albums');
+ if(!Array.isArray(a)||!a.length){
+   label($('#failure'),a.error||'Aucun album disponible.',a.error||'No albums available.');return
+ }
+ $('#album').innerHTML=a.map(x=>`<option value="${esc(x[2])}">${esc(x[0])} · ${esc(x[1]??'?')}</option>`).join('');
+ albums=a;previewAlbum();$('#create').disabled=false;
+}
+function pill(d){
+ const x=d.telemetry||{};
+ const ok=x.status==='ok'&&x.peers!=null&&x.peers>=x.expected_peers;
+ $('#pill').classList.toggle('ok',ok&&!d.ratelimit_15m);
+ $('#pilltxt').textContent=ok?t('Tunnel connecté','Tunnel connected'):t('Tunnel à vérifier','Check tunnel');
+ $('#health').textContent='WireGuard '+(d.tunnel||'—')+' · '+(x.status||'—')+' · '+(d.ratelimit_15m??'—')+t(' limites atteintes / 15 min',' rate-limit hits / 15 min');
+}
+let shareRevision=0,lastShares,lastStats;
+async function loadShares(){
+ const revision=++shareRevision;
+ const d=await j('/shares');
+ if(revision!==shareRevision)return;
+ lastShares=d;drawShares(d,true)
+}
+function drawShares(d,syncInvitations=false){
+ pill(d);
+ const box=$('#shares');
+ if(d.error||!Array.isArray(d.shares)){
+   box.textContent=d.error||t('Indisponible','Unavailable');$('#count').textContent='—';return
+ }
+ const duplicates=duplicateKeys(d.shares);
+ // A language change may redraw an older list while a new share is being created.
+ if(syncInvitations){
+   const active=new Set(d.shares.map(s=>s.key));
+   pruneInvitations(key=>!active.has(key));
+   updateLabels(duplicates)
+ }
+ $('#count').textContent=d.shares.length;
+ if(!d.shares.length){box.innerHTML=`<div class="empty">${t('Aucun partage actif.','No active shares.')}</div>`;return}
+ const metrics=[['opens',t('Ouvertures','Opens')],['downloads',t('Téléchargements','Downloads')],['visitors',t('Visiteurs','Visitors')]];
+ box.innerHTML=`<table><thead><tr><th>${t('Destinataire','Recipient')}</th><th>Album</th>
+ ${metrics.map(([,label])=>`<th>${label}</th>`).join('')}<th>${t('Expire dans','Expires in')}</th><th></th></tr></thead><tbody>`+
+ d.shares.map(s=>`<tr><td class="person"><strong>${esc(s.for||'—')}</strong>${duplicates.has(s.key)?`<small>#${esc(s.ref)}${s.allowDownload==null?'':' · '+accessLabel(s)}</small>`:''}</td><td class="albumName">${esc(s.album)}</td>
+ ${metrics.map(([key,label])=>`<td class="metric"><span>${label}</span>${esc(s[key])}</td>`).join('')}
+ <td class="expires"><span>${t('Expire dans','Expires in')} </span>${esc(fr?s.expires_in.replace(' d',' j'):s.expires_in)}</td>
+ <td class="end"><button class="close" data-k="${esc(s.key)}">${t('Fermer','Close')}</button></td></tr>`).join('')+'</tbody></table>';
+ box.querySelectorAll('.close').forEach((b,i)=>{
+   const share=d.shares[i];
+   b.onclick=()=>closeShare(share.key,guestLabel(share,duplicates))
+ })
+}
+async function loadStats(){
+ lastStats=await j('/stats');drawStats(lastStats)
+}
+function drawStats(a){
+ const box=$('#stats');
+ if(!Array.isArray(a)){box.textContent=a.error||t('Indisponible','Unavailable');return}
+ if(!a.length){box.innerHTML=`<div class=empty>${t('Aucune activité enregistrée.','No activity recorded yet.')}</div>`;return}
+ const metrics=[['shares',t('Partages','Shares')],['opens',t('Ouvertures','Opens')],['views',t('Vues','Photo views')],['downloads',t('Téléchargements','Downloads')],['visitors',t('Visiteurs','Visitors')]];
+ box.innerHTML=`<table><thead><tr><th>Album</th>${metrics.map(([,label])=>`<th>${label}</th>`).join('')}</tr></thead><tbody>`+
+ a.map(s=>`<tr><td class="albumName">${esc(s.album)}</td>${metrics.map(([key,label])=>`<td class="metric"><span>${label}</span>${esc(s[key])}</td>`).join('')}</tr>`).join('')+'</tbody></table>'
+}
+async function closeShare(k,label){
+ if(!confirm(t('Fermer ce partage et désactiver son lien ?','Close this share and disable its link?')+'\n'+label))return;
+ const d=await j('/shares/'+encodeURIComponent(k)+'/close',{method:'POST',headers:{'X-PS':'1'}});
+ if(d.closed){
+   pruneInvitations(key=>key===k);
+ }
+ toast(d.closed?t('Partage fermé','Share closed'):d.message||d.error);loadShares()
+}
+async function copyText(node){
+ try{await navigator.clipboard.writeText(node.textContent);toast(t('Copié dans le presse-papiers','Copied to clipboard'))}
+ catch(e){
+   window.getSelection().selectAllChildren(node);
+   toast(t('Texte sélectionné. Copie-le manuellement.','Text selected. Copy it manually.'))
+ }
+}
+const invitations=new Map();
+const guests=$('#guests');
+function accessLabel(d){
+ return d.allowDownload?t('Téléchargements autorisés','Downloads allowed'):t('Consultation seule','View only')
+}
+function guestName(d){return [d.for,d.album].filter(Boolean).join(' · ')||'—'}
+function duplicateKeys(shares){
+ const seen=new Map(),duplicates=new Set();
+ for(const s of shares){
+   const label=guestName(s).normalize().trim().replace(/\s+/g,' ').toLowerCase();
+   if(seen.has(label)){duplicates.add(seen.get(label));duplicates.add(s.key)}
+   seen.set(label,s.key)
+ }
+ return duplicates
+}
+function guestLabel(d,duplicates){
+ return (duplicates.has(d.key)?'#'+d.ref+' · ':'')+guestName(d)
+}
+function updateLabels(duplicates){
+ for(const option of guests.options){
+   const d=invitations.get(option.value);
+   if(!d)continue;
+   const label=guestLabel(d,duplicates);
+   if(option.text!==label)option.text=label
+ }
+}
+let expiryTimer;
+function scheduleExpiry(){
+ clearTimeout(expiryTimer);
+ let next=Infinity;
+ for(const d of invitations.values())next=Math.min(next,Date.parse(d.expiresAt));
+ if(Number.isFinite(next))expiryTimer=setTimeout(expireInvitations,Math.min(next-Date.now()+1,2147483647))
+}
+function expireInvitations(){
+ pruneInvitations((key,d)=>Date.parse(d.expiresAt)<=Date.now());
+ scheduleExpiry()
+}
+function pruneInvitations(remove){
+ const selected=guests.value;
+ const previousSize=invitations.size;
+ for(const option of Array.from(guests.options)){
+   const key=option.value;
+   if(key&&remove(key,invitations.get(key))){
+     invitations.delete(key);option.remove()
+   }
+ }
+ if(previousSize===invitations.size)return;
+ if(!invitations.size)guests.replaceChildren();
+ else if(!selected||invitations.has(selected))return;
+ else{
+   // Never silently switch the copy buttons to another recipient.
+   const prompt=new Option(t('Choisir une invitation','Choose an invitation'),'');
+   prompt.disabled=true;guests.add(prompt,0);guests.value=''
+ }
+ $('#inactive').hidden=false;
+ resetUnlock()
+}
+function showInvitation(name,d){
+ // Ignore list responses which started before this share existed.
+ shareRevision++;
+ $('#inactive').hidden=true;
+ guests.querySelector('option[value=""]')?.remove();
+ invitations.set(d.key,{...d,for:name});
+ guests.add(new Option('',d.key),0);
+ guests.selectedIndex=0;
+ updateLabels(duplicateKeys(invitations.values()));
+ resetUnlock();scheduleExpiry()
+}
+let qrRevision=0;
+function resetQR(){
+ qrRevision++;
+ $('#qrImage').hidden=true;$('#qrImage').removeAttribute('src');
+ $('#downloadQR').hidden=true;$('#downloadQR').removeAttribute('href');
+ $('#qrPassword').onclick=null
+}
+async function loadQR(d){
+ const revision=qrRevision;
+ const combined=$('#unlock').checked;
+ const data={key:d.key};
+ if(combined)data.password=d.password;
+ label($('#qrStatus'),'Création du QR code…','Creating QR code…');
+ $('#qrPassword').hidden=combined;
+ $('#qrPassword').onclick=async()=>{
+   try{await navigator.clipboard.writeText(d.password);toast(t('Mot de passe copié','Password copied'))}
+   catch(e){$('#two').checked=true;render();$('#copyPassword').click()}
+ };
+ const result=await j('/shares/qr',{method:'POST',headers:{'Content-Type':'application/json','X-PS':'1'},body:JSON.stringify(data)});
+ if(revision!==qrRevision)return;
+ if(result.inactive){
+   pruneInvitations(key=>key===d.key);
+   loadShares();return
+ }
+ if(result.unavailable){
+   label($('#qrStatus'),'Immich indisponible. Réessaie dans un instant.','Immich unavailable. Try again shortly.');return
+ }
+ if(!result.image){
+   label($('#qrStatus'),'QR code indisponible. Vérifie qrencode ou copie le lien.','QR unavailable. Check qrencode or copy the link.');return
+ }
+ label($('#qrStatus'),'');
+ $('#qrImage').src=result.image;$('#qrImage').hidden=false;
+ $('#downloadQR').href=result.image;$('#downloadQR').hidden=false
+}
+function render(keepQR=false){
+ if(!keepQR)resetQR();
+ const qr=$('#qrMode').checked;
+ const d=invitations.get(guests.value),one=$('#one').checked;
+ $('#qrPanel').hidden=!d||!qr;$('#textPanel').hidden=!d||qr;
+ $('#preview').classList.toggle('ready',invitations.size>0);
+ $('#prepared').hidden=!invitations.size;
+ $('#placeholder').hidden=!!invitations.size;
+ $('#clear').hidden=!invitations.size;
+ $('#access').textContent='';
+ $('#modeHint').hidden=!d&&!!invitations.size;
+ $('#second').hidden=one;
+ $('#modeHint').textContent=one
+  ?t('Toute personne qui reçoit le message peut ouvrir l’album.','Anyone with this message can open the album.')
+  :t('Envoie le lien et le mot de passe par deux canaux différents.','Send the link and password through different channels.');
+ $('#example').textContent=one?t('Lien et mot de passe réunis, prêts à coller dans WhatsApp.','Link and password together, ready to paste into WhatsApp.'):
+ t('Deux textes à copier, par exemple pour WhatsApp et SMS.','Two messages to copy, for example for WhatsApp and SMS.');
+ if(qr){
+   $('#example').textContent=t('Crée un partage pour afficher et télécharger son QR code.','Create a share to display and download its QR code.');
+   $('#modeHint').textContent=t('Le QR code est généré localement.','The QR code is generated locally.');
+ }
+ $('#text').replaceChildren();$('#secret').replaceChildren();
+ $('#copyLink').onclick=null;$('#copyPassword').onclick=null;
+ if(!d)return;
+ $('#access').textContent=accessLabel(d);
+ if(qr){
+   const end=new Date(d.expiresAt).toLocaleString(fr?'fr-FR':'en-GB',{dateStyle:'medium',timeStyle:'short'});
+   $('#access').textContent+=t(' · Expire le ',' · Expires ')+end;
+   const combined=$('#unlock').checked;
+   $('#modeHint').textContent=combined?
+     t('Toute personne qui scanne ce code peut ouvrir l’album.','Anyone scanning this code can open the album.'):
+     t('Ce QR code contient uniquement le lien. Transmets le mot de passe séparément.','This QR code contains only the link. Send the password separately.');
+   if(!keepQR)loadQR(d);
+   return
+ }
+ $('#text').lang=$('#secret').lang=d.lang;
+ const url=document.createElement('span');url.className='url';url.textContent=d.link;
+ const message=one?d.combinedInvitation:d.invitation;
+ const at=message.indexOf(d.link);
+ $('#text').replaceChildren(d.note?d.note+'\n\n':message.slice(0,at),url,message.slice(at+d.link.length));
+ if(!one){
+   const password=document.createElement('span');
+   password.textContent=d.password;
+   $('#secret').replaceChildren(d.passwordMessage.slice(0,-d.password.length),password);
+   $('#copyPassword').onclick=()=>copyText(password)
+ }
+ $('#copyText').textContent=one?t('Copier le message complet','Copy complete message'):t('Copier le message 1','Copy message 1');
+ $('#copyLink').onclick=()=>copyText(url)
+}
+$('#copyText').onclick=()=>copyText($('#text'));
+$('#copySecret').onclick=()=>copyText($('#secret'));
+function resetUnlock(){ $('#unlock').checked=false;render() }
+guests.onchange=()=>{
+ $('#inactive').hidden=true;
+ guests.querySelector('option[value=""]')?.remove();
+ resetUnlock()
+};
+$('#unlock').onchange=()=>render();
+function notePlaceholder(){
+ $('#note').placeholder=$('#lang').value==='fr'?'Salut ! Voici le lien vers l’album photo 📷':'Hi! Here’s the photo album 📷'
+}
+$('#lang').onchange=notePlaceholder;
+notePlaceholder();
+$('#modes').onchange=resetUnlock;
+$('#clear').onclick=()=>{
+ if(!confirm(t('Effacer les messages affichés ? Les liens restent actifs. Les mots de passe ne seront plus affichés.','Clear messages? Links stay active. Passwords cannot be retrieved again.')))return;
+ $('#inactive').hidden=true;
+ guests.replaceChildren();invitations.clear();scheduleExpiry();resetUnlock()
+};
+$('#duration').onchange=()=>{$('#custom').hidden=$('#duration').value!=='custom'};
+$('#form').onsubmit=async event=>{
+ event.preventDefault();
+ const names=$('#for').value.split(',').map(s=>s.trim());
+ const failure=$('#failure');label(failure,'');
+ if(names.some(n=>n.length>80)||names.length>1&&(names.includes('')||new Set(names.map(n=>n.toLowerCase())).size!==names.length)){
+   label(failure,'Utilise des noms différents de 80 caractères maximum, séparés par des virgules.','Use distinct names of up to 80 characters, separated by commas.');return
+ }
+ const note=$('#note').value.trim();
+ const duration=$('#duration').value;
+ const body={album:$('#album').value,ttl:duration==='custom'?$('#ttl').value.trim():duration,lang:$('#lang').value};
+ if(!body.album){label(failure,'Choisis un album.','Choose an album first.');return}
+ if(!/^[1-9][0-9]*[hdj]$/.test(body.ttl)){label(failure,'Indique une durée, par exemple 12h ou 7j.','Enter a duration such as 12h or 7d.');return}
+ if($('#downloads').value!=='default')body.allowDownload=$('#downloads').value==='on';
+ const b=$('#create span');$('#album').disabled=true;$('#fields').disabled=true;$('#clear').disabled=true;
+ try{
+   for(const [i,name] of names.entries()){
+     const progress=(i+1)+' / '+names.length;
+     label(b,'Création '+progress,'Creating '+progress);
+     const d=await j('/shares/open',{method:'POST',headers:{'Content-Type':'application/json','X-PS':'1'},body:JSON.stringify({...body,for:name})});
+     if(!d.invitation){
+       const reason=text=>(name?name+' — ':'')+(d.message||d.error||text);
+       label(failure,reason('Vérifie les partages actifs.'),reason('Check active shares.'));
+       $('#for').value=names.slice(i).join(', ');return
+     }
+     showInvitation(name,{...d,note,lang:body.lang})
+   }
+   $('#for').value='';$('#note').value='';
+   if(matchMedia('(max-width: 800px)').matches)$('#preview').scrollIntoView({block:'start'})
+ }finally{$('#album').disabled=false;$('#fields').disabled=false;$('#clear').disabled=false;label(b,'Créer le partage','Create share');loadShares()}
+};
+function tab(stats){
+ $('#sharing').hidden=stats;$('#activity').hidden=!stats;
+ $('#shareTab').setAttribute('aria-pressed',!stats);$('#statsTab').setAttribute('aria-pressed',stats);
+ if(stats)loadStats()
+}
+$('#shareTab').onclick=()=>tab(false);
+$('#statsTab').onclick=()=>tab(true);
+function refresh(){loadShares();if(!$('#activity').hidden)loadStats()}
+// Timers can be suspended while the tab is in the background.
+document.addEventListener('visibilitychange',()=>{
+ if(!document.hidden){expireInvitations();refresh()}
+});
+$('#preview').addEventListener('click',event=>{
+ const d=invitations.get(guests.value);
+ if(d&&Date.parse(d.expiresAt)<=Date.now()){
+   event.preventDefault();event.stopPropagation();expireInvitations()
+ }
+},true);
+$('#uiLang').onclick=()=>{
+ fr=!fr;
+ translate();
+ try{localStorage.setItem(languageKey,document.documentElement.lang)}catch{}
+ $('#toast').hidden=true;
+ if(lastShares)drawShares(lastShares);
+ if(lastStats)drawStats(lastStats);
+ render(true)
+};
+render();loadAlbums();refresh();setInterval(refresh,15000);
 """
 
-PAGE_TEMPLATE = r"""<!doctype html><html lang=en><head><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1"><title>Photo Share</title><style>
-:root{--bg:#0d0e12;--card:#16181f;--card2:#1c1f28;--bd:#282c37;--tx:#e8eaef;--dim:#868c9c;--acc:#5b9cff;--ok:#3ddc84;--warn:#ffcc55;--danger:#ff6b6b}
-*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
-body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.55 -apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif}
-.wrap{max-width:900px;margin:0 auto;padding:28px 18px 80px}
-.top{display:flex;align-items:baseline;gap:12px;margin-bottom:22px}
-h1{font-size:19px;font-weight:650;margin:0}.sub{color:var(--dim);font-size:12.5px}
-.pill{margin-left:auto;display:flex;gap:8px;align-items:center;font-size:12px;color:var(--dim);font-family:ui-monospace,monospace}
-.dot{width:7px;height:7px;border-radius:50%;display:inline-block;background:var(--ok)}.dot.warn{background:var(--warn)}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:20px;margin-bottom:18px}
-.card h2{font-size:13px;font-weight:600;margin:0 0 14px;letter-spacing:.01em}
-.grid{display:grid;grid-template-columns:2fr 1fr 1fr auto;gap:12px;align-items:end}
-@media(max-width:640px){.grid{grid-template-columns:1fr}}
-label{display:block;font-size:10.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.05em;margin-bottom:5px}
-select,input{width:100%;background:var(--bg);border:1px solid var(--bd);color:var(--tx);padding:10px 12px;border-radius:9px;font-size:14px;font-family:inherit;outline:none}
-select:focus,input:focus{border-color:var(--acc)}
-button{border:0;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit;transition:.12s}
-.primary{background:var(--acc);color:#fff;padding:10px 18px;white-space:nowrap}.primary:hover{filter:brightness(1.08)}.primary:disabled{opacity:.5;cursor:default}
-.copy{background:var(--card2);color:var(--tx);border:1px solid var(--bd);padding:5px 11px;font-size:11px}.copy:hover{border-color:var(--acc)}
-.close{background:transparent;border:1px solid var(--bd);color:var(--danger);padding:5px 12px;font-size:12px}.close:hover{border-color:var(--danger)}
-.result{background:linear-gradient(180deg,#12241a,#12201a);border:1px solid #235c3c;border-radius:11px;padding:16px;margin-top:16px;display:none}
-.result.show{display:block;animation:f .25s}@keyframes f{from{opacity:0;transform:translateY(-4px)}}
-.rrow{display:flex;align-items:center;gap:10px;margin:7px 0;font-family:ui-monospace,monospace;font-size:12.5px}
-.rrow b{color:var(--dim);font-weight:400;min-width:92px;font-family:inherit;font-size:12px}
-.rrow span.v{flex:1;word-break:break-all;color:var(--tx)}
-.hint{color:var(--dim);font-size:11.5px;margin-top:10px}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th{text-align:left;font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--dim);font-weight:600;padding:0 10px 9px;border-bottom:1px solid var(--bd)}
-th.n,td.n{text-align:right;font-variant-numeric:tabular-nums;font-family:ui-monospace,monospace}
-td{padding:11px 10px;border-bottom:1px solid var(--bd);vertical-align:middle}
-tr:last-child td{border-bottom:0}
-.nm{font-weight:600}.mut{color:var(--dim);font-size:12px}
-.tag{display:inline-block;background:var(--card2);border:1px solid var(--bd);border-radius:6px;padding:1px 7px;font-size:11px;color:var(--dim);font-family:ui-monospace,monospace}
-.empty{color:var(--dim);font-size:13px;padding:10px 2px}
-.big{font-variant-numeric:tabular-nums;font-weight:650}
-.toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:var(--card2);border:1px solid var(--bd);padding:11px 18px;border-radius:10px;opacity:0;transition:.2s;font-size:13px;pointer-events:none}
-.toast.show{opacity:1}
-</style></head><body><div class=wrap>
-<div class=top><h1>📸 Photo Share</h1><div class=sub>Immich shares · closed by default</div>
-<div class=pill id=pill><span class=dot></span><span id=pilltxt>…</span></div></div>
+PAGE_TEMPLATE = r"""<!doctype html><html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Immich Share</title>
+<style>
+:root{--ink:#17243f;--sub:#5b6982;--line:#dfe4ee;--bg:#f4f6fb;--blue:#354cdd;--pale:#edf1ff}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;color:var(--ink);background:var(--bg);font:15px/1.48 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+.wrap{width:min(1080px,92%);margin:auto}
+header{background:white;border-bottom:1px solid var(--line)}
+.bar,.brand,nav,.line,.status summary,button{display:flex;align-items:center}
+.bar{min-height:74px;gap:24px}
+.bar nav{margin-left:26px}
+.brand{font-size:21px;font-weight:720;letter-spacing:-.9px;white-space:nowrap;gap:10px}
+.brand span{color:var(--blue)}
+.brand svg{height:36px;width:36px}
+nav{gap:26px;align-self:stretch}
+button,select,input{font:inherit;color:inherit}
+button,select,summary,.segment label{cursor:pointer}
+button{border:none;background:none;justify-content:center;gap:8px;font-size:14px;font-weight:600;padding:0}
+button:disabled,fieldset:disabled{opacity:.6;cursor:wait}
+button:hover{color:var(--blue)}
+button:focus-visible,summary:focus-visible,.segment input:focus-visible+span{outline:3px solid #8797fb;outline-offset:3px}
+svg{display:block;flex-shrink:0}
+nav button{height:100%;border-bottom:3px solid transparent;padding:4px 3px 0;color:var(--sub)}
+nav [aria-pressed=true]{color:var(--blue);border-color:currentColor}
+.status{position:relative;margin-left:auto}
+#uiLang{height:36px;padding:0 10px;gap:7px;border:1px solid var(--line);border-radius:10px;font-size:13px}
+#uiLang:hover{background:var(--pale)}
+#uiLang svg{width:21px;border-radius:3px;box-shadow:0 0 0 1px #17243f12}
+html[lang=fr] #uiLang .en,html[lang=en] #uiLang .fr{display:none}
+summary{list-style:none}summary::-webkit-details-marker{display:none}
+.status summary{gap:8px;font-size:13px;font-weight:550;color:var(--sub)}
+.status summary:before{content:"";width:7px;height:7px;border-radius:50%;background:#df8722;box-shadow:0 0 0 4px #fff3df}
+.status.ok summary:before{background:#12976b;box-shadow:0 0 0 4px #e2f7ef}
+#health{position:absolute;z-index:2;right:0;top:32px;padding:12px 16px;font-size:13px;background:var(--ink);color:white;white-space:nowrap;border-radius:10px}
+h1,h2,h3,p{margin:0}
+main.wrap{padding:36px 0 60px}
+h1{font-size:clamp(28px,3vw,36px);line-height:1.2;font-weight:700;letter-spacing:-1.35px;margin-bottom:24px}
+h2{font-size:19px;letter-spacing:-.55px;line-height:1.35}
+h3{font-size:17px;letter-spacing:-.3px}
+.columns{display:grid;grid-template-columns:1.04fr 1fr;gap:24px;align-items:start}
+.panel{min-width:0;background:white;box-shadow:0 3px 8px #16264504,0 1px 2px #16264504;border:1px solid var(--line);border-radius:20px;overflow:hidden}
+.pad{padding:26px 28px}
+fieldset{padding:0;margin:0;border:none;min-width:0}
+#fields,.grid{display:grid;gap:20px}
+.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+#fields>div{min-width:0}
+label:not(.segment label){display:block;font-weight:590;font-size:14px;letter-spacing:-.12px;margin-bottom:7px}
+label small{color:var(--sub);font-weight:400;font-size:13px}
+select,input:not([type=radio],[type=checkbox]){width:100%;border:1px solid #ced6e3;border-radius:11px;background:white;height:46px;padding:0 13px;font-size:15px;outline:none}
+select{appearance:none;padding-right:32px;text-overflow:ellipsis}
+select:focus,input:not([type=radio],[type=checkbox]):focus{border-color:var(--blue);box-shadow:0 0 0 3px var(--pale)}
+.control{position:relative}
+.control:after,.status summary:after{content:'';border:solid var(--sub);border-width:0 1.7px 1.7px 0;transform:rotate(45deg);width:6px;height:6px;pointer-events:none}
+.control:after{position:absolute;right:18px;top:calc(50% - 5px)}
+.status summary:after{margin:-3px 0 0 3px}
+.icon{position:absolute;top:13px;left:14px;pointer-events:none;color:#687896}
+.icon+select,.icon+input:not([type=radio],[type=checkbox]){padding-left:44px}
+.hint,.empty,#access{font-size:13px;color:var(--sub);line-height:1.48}
+.hint{margin-top:7px}
+#failure{color:#ae3243;overflow-wrap:anywhere}
+#failure:not(:empty),#custom{margin-top:10px}
+.primary{min-height:48px;width:100%;border-radius:12px;color:white;background:var(--blue);font-size:15px;box-shadow:0 3px 6px #3445cd19}
+.primary:hover{background:#263bc7;color:white}
+#preview{scroll-margin:12px}
 
-<div class=card><h2>New share</h2>
-<div class=grid>
-<div><label>Album</label><select id=album></select></div>
-<div><label>Duration</label><input id=ttl value=48h placeholder=48h></div>
-<div><label>For (optional)</label><input id=for placeholder=Alex></div>
-<div><button class=primary id=create>Create</button></div></div>
-<div class=result id=result>
-<div class=rrow><b>Link</b><span class=v id=rlink></span><button class=copy data-c=rlink>copy</button></div>
-<div class=rrow><b>Password</b><span class=v id=rpw></span><button class=copy data-c=rpw>copy</button></div>
-<div class=hint>📤 Send the link and password over <b>two different channels</b> (for example, the link by WhatsApp and password by SMS).</div>
-</div></div>
+.line{justify-content:space-between;gap:10px}
+.segment{display:grid;grid-template-columns:1.13fr 1.24fr 1fr;gap:4px;background:#eff2f8;padding:4px;border-radius:12px;margin:17px 0 14px}
+.segment label{position:relative}
+.segment input{position:absolute;opacity:0}
+.segment span{display:flex;align-items:center;justify-content:center;gap:7px;min-height:37px;font-size:14px;font-weight:600;color:var(--sub);border-radius:9px}
+.segment :checked+span{color:var(--blue);background:white;box-shadow:0 1px 4px #273a6524}
+#placeholder{padding:15px 0 12px}
+#placeholder h3{margin-bottom:5px}
+#example{color:var(--sub);font-size:14px}
+#modeHint{display:flex;align-items:start;gap:9px;color:#425471;background:#f3f6fc;padding:12px 14px;border-radius:11px;margin-top:14px;font-size:13px}
+#modeHint:before{content:'i';border:1.5px solid;border-radius:50%;line-height:14px;min-width:14px;text-align:center;margin-top:1px;font-size:11px;font-weight:650}
+#preview:has(#one:checked) #modeHint{background:#fff5e3;color:#875022}
+#guests{font-weight:600;height:39px;font-size:14px}
+#access{margin:5px 0 12px}
+.bubble{padding:14px 16px;border:1px solid #dae2fe;background:#f2f5ff;border-radius:12px 12px 12px 3px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;font-size:14px}
+.url{color:#203ed6}
+.actions{display:flex;gap:12px;align-items:center;margin-top:10px;flex-wrap:wrap}
+.copy{color:white;background:var(--blue);border-radius:10px;padding:10px 14px;font-size:13px}
+.copy:hover{background:#243ac5;color:white}
+.quiet{color:var(--sub);font-size:13px;min-height:36px}
+#second{margin-top:16px}
+#secret{background:#f6f7fa;border-color:#e4e8f0}
+#copySecret{background:var(--pale);color:var(--blue)}#copySecret:hover{background:#dce4ff}
+.list{margin-top:24px}
+.list h2{display:flex;align-items:center;gap:10px;padding:23px 26px 18px}
+#count{background:var(--pale);color:var(--blue);padding:2px 9px;border-radius:12px;font-size:13px}
+.empty{padding:16px 26px 28px}
+table{width:100%;border-collapse:collapse;font-size:14px;text-align:left;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+th{font-size:12px;font-weight:550;color:var(--sub);background:#f8f9fc}
+th,td{padding:12px 15px;border-top:1px solid #e8ebf3}
+th:first-child,td:first-child{padding-left:26px}
+td:last-child{padding-right:26px}
+td.metric,th:nth-child(n+3),#stats th:nth-child(2){text-align:center}
+.person small{display:block;color:var(--sub);margin-top:4px}
+td.metric span,.expires span{display:none}
+.expires{text-align:center;color:var(--sub);white-space:nowrap}
+.close{color:#b03b51;font-size:13px;margin-left:auto;padding:7px 12px;border:1px solid var(--line);border-radius:9px}
+.close:hover{background:#fff1f4;color:#952537}
+#toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:var(--ink);color:white;box-shadow:0 4px 24px #17243f33;padding:12px 18px;border-radius:12px;width:max-content;max-width:95%;pointer-events:none}
+@media(max-width:970px){
+ .wrap{width:94%}.bar{gap:18px}.bar nav{margin-left:10px}.pad{padding:22px}.columns{gap:16px}th,td{padding:12px 8px}
+}
+@media(max-width:800px){
+ .wrap{width:min(92%,560px)}.bar{flex-wrap:wrap;gap:0;min-height:0;padding-top:16px}
+ .bar nav{margin-left:0}#uiLang{margin-left:16px;height:40px}
+ .brand{font-size:19px;gap:7px}.brand svg{width:30px;height:30px}
+ .status summary{font-size:12px}nav{width:100%;order:3;gap:20px;margin-top:5px;height:46px}
+ main.wrap{padding-top:23px}h1{margin-bottom:16px}
+ .columns{grid-template-columns:minmax(0,1fr)}.pad{padding:20px}.panel{border-radius:16px}
+ #fields{gap:16px}.grid{gap:10px}.landscape{height:100px}
+ select,input:not([type=radio],[type=checkbox]){font-size:16px}
+ .segment span{font-size:13px;gap:5px}.list{margin-top:16px}
+ .list h2{padding:19px 20px}
+ table,tbody{display:block}thead{display:none}
+ tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 6px;padding:18px 20px;border-top:1px solid var(--line);align-items:center}
+ td,td:first-child,td:last-child{padding:0;border:0}
+ .person,.albumName{grid-column:1/-1}
+ .person+.albumName{color:var(--sub);margin-top:-10px}
+ td.metric,.expires{text-align:left;font-weight:600}
+ td.metric span,.expires span{display:block;font-size:11px;color:var(--sub);font-weight:450}
+ .expires{grid-column:span 2}.close{min-height:40px}
+}
+@media(max-width:460px){
+ .bar{display:grid;grid-template-columns:1fr auto}
+ #uiLang{grid-area:1/2;justify-self:end}
+ .status{grid-area:2/2}
+ #health{max-width:90vw;white-space:normal;width:max-content}
+}
+@media(max-width:360px){.grid{grid-template-columns:1fr}nav{gap:12px}}
+@media(max-width:390px){.pad{padding:16px}.segment svg{display:none}.grid label{font-size:13px}.status summary:after{display:none}}
 
-<div class=card><h2>Active shares</h2>
-<div id=shares><div class=empty>loading…</div></div></div>
+main.wrap{padding-top:22px}
+.hero{position:relative;isolation:isolate;display:flex;align-items:end;justify-content:space-between;gap:18px;min-height:235px;overflow:hidden;padding:32px;margin-bottom:22px;border-radius:22px;color:white;background:#34466c}
+.hero:after,.landscape,#cover{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 55%;z-index:-2}
+.hero:after{content:"";z-index:-1;background:linear-gradient(0deg,#071532dd,transparent 75%),linear-gradient(90deg,#09173c55,transparent 75%)}
+.caption{min-width:0;text-shadow:0 1px 5px #09173555}
+.caption label{font-size:12px;letter-spacing:1.3px;text-transform:uppercase;opacity:.9}
+#albumTitle{margin:0 0 6px;overflow-wrap:anywhere;font-weight:650}
+#counts{font-size:14px;font-weight:550}
+.picker{position:relative;flex-shrink:0;display:flex;align-items:center;gap:10px;border:1px solid #ffffff99;background:#0d183c55;backdrop-filter:blur(12px);padding:11px 16px;border-radius:12px;font-size:14px;font-weight:600}
+.picker select{position:absolute;inset:0;opacity:0;height:100%}
+.picker:focus-within{outline:3px solid white;outline-offset:3px}
+#fields{gap:16px}
+textarea{width:100%;display:block;resize:vertical;min-height:70px;font:inherit;color:inherit;padding:12px 14px;border:1px solid #ced6e3;border-radius:11px}
+textarea:focus{outline:2px solid var(--blue)}
+#qrBox{background:white;border:1px solid var(--line);border-radius:14px;min-height:206px;display:grid;place-items:center;padding:8px;margin:12px 0}
+#qrImage{width:202px;max-width:100%;image-rendering:pixelated}
+#qrStatus{color:var(--sub);max-width:270px;text-align:center}
+#qrPanel .qrChoice{display:flex;gap:8px;align-items:center;cursor:pointer;margin:14px 0}
+#unlock{accent-color:var(--blue);width:17px;height:17px;cursor:pointer;margin:0}
+#downloadQR{text-decoration:none;line-height:20px}
+#preview:has(#qrMode:checked):has(#unlock:checked) #modeHint{background:#fff5e3;color:#875022}
+#placeholder{border:1px dashed #cbd4e4;border-radius:14px;background:#fafbff;padding:28px 20px;text-align:center}
+#placeholder h3{margin-bottom:10px}
+@media(max-width:1020px){.segment svg{display:none}.segment span{font-size:13px}}
+@media(max-width:800px){
+ .hero{min-height:215px;padding:18px;margin-bottom:16px;flex-direction:column-reverse;align-items:stretch}
+ .picker{align-self:flex-end;background:#0b153a80;padding:9px 13px;font-size:13px}
+ main.wrap{padding-top:14px}.caption label{font-size:10px}
+ #counts{font-size:13px}.segment span{font-size:12px;line-height:1.1;text-align:center}
+ textarea{font-size:16px}
+}
+</style></head>
+<body>
+<header><div class="wrap bar">
+<div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="11" fill="#354cdd"/><rect x="11" y="7" width="17" height="19" rx="3" transform="rotate(12 19 16)" fill="#a2c2ff"/><rect x="7" y="10" width="18" height="18" rx="4" fill="white"/><circle cx="12" cy="15" r="2" fill="#f3a43e"/><path d="M9 24l4-5 3 3 4-6 3 5v4H9Z" fill="#354cdd"/></svg>
+<div>Immich <span>Share</span></div></div>
+<nav><button id="shareTab" aria-pressed="true" data-en="Sharing">Partages</button><button id="statsTab" aria-pressed="false" data-en="Statistics">Statistiques</button></nav>
+<details class="status" id="pill"><summary><span id="pilltxt">WireGuard</span></summary><div id="health"></div></details>
+<button id="uiLang" type="button" aria-label="Passer en anglais">
+<svg class="fr" viewBox="0 0 24 16" aria-hidden="true"><path fill="#002395" d="M0 0h8v16H0z"/><path fill="#fff" d="M8 0h8v16H8z"/><path fill="#ed2939" d="M16 0h8v16h-8z"/></svg>
+<svg class="en" viewBox="0 0 24 16" aria-hidden="true"><rect width="24" height="16" fill="#012169"/><path stroke="#fff" stroke-width="3.5" d="m0 0 24 16M0 16 24 0"/><path stroke="#c8102e" stroke-width="1.5" d="m0 0 24 16M0 16 24 0"/><path stroke="#fff" stroke-width="6" d="M12 0v16M0 8h24"/><path stroke="#c8102e" stroke-width="3.5" d="M12 0v16M0 8h24"/></svg>
+<span data-en="EN">FR</span>
+</button>
+</div></header>
+<main class="wrap">
+<section id="sharing">
+<div class="hero">
+<svg class="landscape" viewBox="0 0 640 168" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+<defs>
+<linearGradient id="sky" x2="0" y2="1"><stop stop-color="#b2c9ff"/><stop offset=".7" stop-color="#ffe2c5"/></linearGradient>
+<linearGradient id="water" x2="0" y2="1"><stop stop-color="#b6def9"/><stop offset="1" stop-color="#6f9ded"/></linearGradient>
+<path id="pine" d="M0 0l-5 15 3-1-6 10 4-1-7 11 10-2v7h2v-7l10 2-7-11 4 1-6-10 3 1Z"/>
+</defs>
+<rect width="640" height="168" fill="url(#sky)"/>
+<circle cx="426" cy="69" r="36" fill="#fff5c3"/>
+<path fill="#fff2e4" opacity=".8" d="M0 36h70q20-18 37-3 23-5 42 5H0M449 28h45q14-18 30-7 15-1 26 6h31l-4 3H456"/>
+<path fill="#b5abe7" d="M0 87l97-25 41 13 43-20 21 5 38-15 35 18 42-15 67 37 26-10 30 4 52-28 60 15 88-38v130H0"/>
+<path fill="#8294dd" d="M0 68l90-17 68 23 62-48 59 42 24-9 47 28 88 26 42-54 21 1 36-33 26 16 24-4 53 24v93H0"/>
+<path fill="#f3f5ff" d="M179 58l41-32 44 31-31-12 5 10-22-15-13 12 4-10zm327 0 31-31 26 16-17-2 6 9-17-12-5 9-4-3Z"/>
+<path fill="#536fc5" d="M0 85l64-12 43 7 28-14 92 33 73-25 79 32 41 2 52-30 20-6 51-18 97 24v78H0"/>
+<path fill="#304e9a" d="M0 50l57 11 120 48 46 8 37 9H0M640 41l-78 27-102 44-77 15h257"/>
+<path fill="url(#water)" d="M0 120h640v48H0Z"/>
+<path fill="#f8eee0" d="M310 128h98l-50 2zm34 7h64l-12 2zm-66 16h111l-43 2zm-75-11h97l-40 1z"/>
+<path fill="#203972" d="M0 62l83 37 79 22 85 10-92 3-85 20L0 162M640 66l-87 30-60 24-63 7 130 7 80 20"/>
+<g fill="#132c64">
+<use href="#pine" transform="translate(48 46) scale(2.4)"/><use href="#pine" transform="translate(86 75) scale(1.7)"/>
+<use href="#pine" transform="translate(114 95)"/><use href="#pine" transform="translate(580 65) scale(2.25)"/>
+<use href="#pine" transform="translate(611 42) scale(3)"/><use href="#pine" transform="translate(548 85) scale(1.5)"/>
+<path d="M0 93l58 20 85 39 45 16H0m640-53-85 24-120 29h205"/>
+</g>
+<path d="M293 27q6-1 10 4 4-5 10-4m-1 13q4-1 8 3 3-4 8-3" stroke="#304674" stroke-width="2" fill="none" stroke-linecap="round"/>
+</svg>
+<img id="cover" alt="" hidden>
+<div class="caption">
+<label for="album" data-en="Selected album">Album sélectionné</label>
+<h1 id="albumTitle" dir="auto">…</h1>
+<p id="counts"></p>
+</div>
+<div class="picker"><span data-en="Change album">Changer d’album</span>
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+<select id="album"></select></div>
+</div>
+<div class="columns">
+<form class="panel pad" id="form" autocomplete="off">
+<fieldset id="fields">
+<h2 data-en="Share settings">Options de partage</h2>
+<div><label for="for"><span data-en="Recipients">Destinataires</span> <small data-en="(optional)">(facultatif)</small></label>
+<div style="position:relative"><svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10" cy="8" r="4"/><path d="M3 21v-2a7 6 0 0 1 14 0v2m2-15q5 3 0 6m1 3q3 1 3 5"/></svg>
+<input id="for" placeholder="Alex, Sam"></div><p class="hint" data-en="Separate names with commas. Each guest gets a unique link.">Sépare les prénoms par des virgules. Chacun aura son propre lien.</p></div>
+<div class="grid">
+<div><label for="duration" data-en="Duration">Durée</label><div class="control"><select id="duration">
+<option value="24h" data-en="1 day">1 jour</option><option value="48h" selected data-en="2 days">2 jours</option>
+<option value="3d" data-en="3 days">3 jours</option><option value="7d" data-en="7 days">7 jours</option>
+<option value="14d" data-en="14 days">14 jours</option><option value="30d" data-en="30 days">30 jours</option>
+<option value="custom" data-en="Custom">Autre durée</option></select></div>
+<div id="custom" hidden><input id="ttl" aria-label="Durée personnalisée" placeholder="12h / 7j"></div></div>
+<div><label for="lang" data-en="Message language">Langue du message</label><div class="control"><select id="lang"><option value="fr">Français</option><option value="en">English</option></select></div></div>
+</div>
+<div><label for="downloads" data-en="Downloads">Téléchargements</label><div class="control"><select id="downloads">
+<option value="default" data-en="Use server setting">Réglage du serveur</option><option value="on" data-en="Allow downloads">Autoriser les téléchargements</option><option value="off" data-en="View only">Consultation seule</option></select></div></div>
+<div><label for="note"><span data-en="Personal message">Message personnalisé</span> <small data-en="(optional)">(facultatif)</small></label>
+<textarea id="note" rows="2" maxlength="500" spellcheck="false"></textarea></div>
+<button class="primary" id="create" disabled><span data-en="Create share">Créer le partage</span>
+<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
+</fieldset><div id="failure" role="alert"></div></form>
+<section id="preview" class="panel">
 
-<div class=card><h2>Album statistics</h2>
-<div id=stats><div class=empty>loading…</div></div>
-<div class=hint>Unique visitors are derived from hashed client addresses. History remains available after a share expires.</div></div>
-</div><div class=toast id=toast></div>
-<script>@@SCRIPT@@</script></body></html>"""
+
+<div class="pad">
+<div class="line"><h2 data-en="Invitation">Invitation</h2><button class="quiet" id="clear" hidden data-en="Clear messages">Effacer les messages</button></div>
+<fieldset id="modes" class="segment" aria-label="Format">
+<label><input type="radio" name="mode" id="one"><span><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 14a4 4 0 0 1-4 4h-6l-6 4v-5q-2-1-2-4V8q0-4 5-4h9q5 0 5 4Z"/></svg><b data-en="One message">Un message</b></span></label>
+<label><input type="radio" name="mode" id="two" checked><span><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 16l-3 3V7q0-3 3-3h9q3 0 3 3v5q0 3-3 3H7Z M9 18h8l4 3v-10"/></svg><b data-en="Two messages">Deux messages</b></span></label>
+<label><input type="radio" name="mode" id="qrMode"><span><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 13v4h4v4m-5-1h2m5-7v3h2"/></svg><b data-en="QR code">QR code</b></span></label>
+</fieldset>
+<p id="inactive" role="status" class="hint" hidden data-en="This share has expired or been closed.">Ce partage a expiré ou a été fermé.</p>
+<div id="placeholder"><h3 data-en="Your invitation will appear here">Ton invitation apparaîtra ici</h3><p id="example"></p></div>
+<div id="prepared" hidden>
+<div class="control"><select id="guests" aria-label="Destinataire"></select></div><p id="access"></p>
+<div id="qrPanel" hidden>
+<div id="qrBox"><img id="qrImage" alt="QR code" hidden><span id="qrStatus" role="status"></span></div>
+<label class="qrChoice"><input type="checkbox" id="unlock"><span data-en="Include password in QR code">Inclure le mot de passe dans le QR code</span></label>
+<div class="actions"><a id="downloadQR" class="copy" download="immich-share.png" hidden data-en="Download PNG">Télécharger le PNG</a>
+<button id="qrPassword" class="quiet" data-en="Copy password">Copier le mot de passe</button></div>
+</div>
+<div id="textPanel"><div id="text" class="bubble"></div>
+<div class="actions"><button id="copyText" class="copy"></button><button id="copyLink" class="quiet" data-en="Copy link">Copier le lien</button></div>
+<div id="second"><div id="secret" class="bubble"></div><div class="actions"><button id="copySecret" class="copy" data-en="Copy message 2">Copier le message 2</button>
+<button id="copyPassword" class="quiet" data-en="Copy password">Copier le mot de passe</button></div></div>
+</div>
+</div><p id="modeHint"></p></div></section>
+</div>
+<section class="panel list"><h2><span data-en="Active shares">Partages actifs</span><span id="count">—</span></h2>
+<div id="shares"></div></section></section>
+<section id="activity" hidden><h1 data-en="Album statistics">Statistiques par album</h1>
+<div class="panel list" id="stats"></div><p class="hint" data-en="Visitor counts are estimated from hashed IP addresses. Statistics remain after expiry.">Les visiteurs sont estimés à partir des adresses IP hachées. Les statistiques restent disponibles après expiration.</p></section>
+</main><div id="toast" role="status" hidden></div>
+<script>@@SCRIPT@@</script></body></html>
+"""
 
 PAGE = PAGE_TEMPLATE.replace("@@SCRIPT@@", SCRIPT)
 # CSP hash of the single inline script: XSS cannot execute injected script.
@@ -814,9 +1426,9 @@ def parse_open_output(stdout):
     key = obj.get("key")
     link = obj.get("link")
     password = obj.get("password")
-    if not isinstance(key, str) or not KEY_RE.match(key):
+    if not isinstance(key, str) or not KEY_RE.fullmatch(key):
         raise ValueError("missing or invalid key")
-    if not isinstance(link, str) or not link.startswith("https://"):
+    if not isinstance(link, str) or link != f"{S.immich.public_base}/share/{key}":
         raise ValueError("missing or invalid link")
     if not isinstance(password, str) or not password:
         raise ValueError("missing password")
@@ -824,6 +1436,7 @@ def parse_open_output(stdout):
     album = obj.get("album")
     return {
         "key": key,
+        "ref": _share_ref(key)[:8].upper(),
         "link": link,
         "password": password,
         "expiresAt": expires if isinstance(expires, str) else "",
@@ -1017,6 +1630,12 @@ class H(BaseHTTPRequestHandler):
             )
         if self.path == "/albums":
             return self._json(200, _albums())
+        preview = re.fullmatch(r"/albums/([^/]+)/preview", self.path)
+        if preview and UUID_RE.fullmatch(preview[1]):
+            data = _album_preview(preview[1])
+            if data is None:
+                return self._json(404, {"error": "album unavailable"})
+            return self._json(200, data)
         if self.path == "/shares":
             shares, error = [], None
             try:
@@ -1080,15 +1699,43 @@ class H(BaseHTTPRequestHandler):
         data, error = self._read_json_body()
         if error is not None:
             return self._json(*error)
+        if self.path == "/shares/qr":
+            key = data.get("key")
+            password = data.get("password", "")
+            if (
+                set(data) - {"key", "password"}
+                or not isinstance(key, str) or not KEY_RE.fullmatch(key)
+                or not isinstance(password, str)
+                or ("password" in data and not re.fullmatch(r"[a-z0-9]{5}(?:\.[a-z0-9]{5}){3}", password))
+            ):
+                return self._json(400, {"error": "invalid QR request"})
+            try:
+                active = any(share["key"] == key for share in _immich_shares())
+            except (SystemExit, Exception):
+                return self._json(502, {"unavailable": True, "error": "Immich unavailable"})
+            if not active:
+                return self._json(410, {"inactive": True})
+            url = cli.qr_share_url(f"{S.immich.public_base}/share/{key}", password, bool(password))
+            png = cli.render_qr(url, png=True)
+            if not png:
+                return self._json(503, {"error": "qrencode unavailable"})
+            return self._json(200, {"image": "data:image/png;base64," + base64.b64encode(png).decode("ascii")})
         if self.path == "/shares/open":
             album = str(data.get("album") or "").strip()
             ttl = str(data.get("ttl") or "48h").strip()
             who = str(data.get("for") or "").strip()
+            lang = data.get("lang", "fr")
+            if lang not in ("fr", "en") or len(who) > 80:
+                return self._json(400, {"message": "Invalid language or recipient"})
             if not album:
                 return self._json(400, {"message": "❌ Album is required"})
             if not TTL_RE.match(ttl):
                 return self._json(400, {"message": "❌ Invalid duration"})
             args = ["open", "--json", f"--ttl={ttl}"]
+            if "allowDownload" in data:
+                if not isinstance(data["allowDownload"], bool):
+                    return self._json(400, {"message": "Invalid download setting"})
+                args.append("--download" if data["allowDownload"] else "--no-download")
             if who:
                 args.append(f"--for={who}")
             args += ["--", album]
@@ -1099,21 +1746,25 @@ class H(BaseHTTPRequestHandler):
                 return self._json(502, {"message": "❌ share tool unavailable"})
             if rc != 0:
                 log("cli", f"open exited {rc}: {_cli_error_message(err, '')}")
-                return self._json(502, {"message": f"❌ {_cli_error_message(err, out)}"})
+                return self._json(502, {"message": f"❌ {_cli_error_message(err, '')}"})
             try:
                 created = parse_open_output(out)
-            except ValueError as exc:
+                invitation = cli.invitation_text(created["link"], created["expiresAt"], lang)
+                combined = cli.invitation_text(
+                    created["link"], created["expiresAt"], lang, password=created["password"]
+                )
+            except ValueError:
                 # Never log stdout: on success it would contain the password.
-                log("cli", f"open produced unusable --json output: {exc}")
+                log("cli", "open produced unusable --json output")
                 return self._json(502, {"message": "❌ share tool returned unexpected output"})
             return self._json(
                 200,
                 {
                     "message": "✅ Share created",
-                    "link": created["link"],
-                    "password": created["password"],
-                    "expiresAt": created["expiresAt"],
-                    "album": created["album"],
+                    **created,
+                    "invitation": invitation,
+                    "combinedInvitation": combined,
+                    "passwordMessage": cli.password_message(created["password"], lang),
                 },
             )
         m = re.match(r"^/shares/([A-Za-z0-9_-]{8,128})/close$", self.path)
@@ -1129,7 +1780,7 @@ class H(BaseHTTPRequestHandler):
             if rc != 0:
                 log("cli", f"close exited {rc}: {_cli_error_message(err, out)}")
                 return self._json(502, {"message": f"❌ {_cli_error_message(err, out)}"})
-            return self._json(200, {"message": "✅ Share closed"})
+            return self._json(200, {"message": "✅ Share closed", "closed": True})
         self._json(404, {"message": "not found"})
 
 

@@ -5,7 +5,8 @@ Creates an Immich shared link AND opens the matching Caddy routes on the VPS
 and nginx forward on the NAS, then closes everything on expiry (sweep).
 
 Standard library only. Commands:
-    immich-share open  "Summer 2026" --ttl 24h --for "Alex"
+    immich-share open  "Summer 2026" --ttl 7d --for "Alex" --whatsapp
+    immich-share message <key-prefix>
     immich-share list
     immich-share close <key|prefix>
     immich-share sweep
@@ -242,8 +243,12 @@ class Immich:
         self.api_key_file = key_file
         self.public_base = cfg["immich"]["public_base_url"].rstrip("/")
         public = urllib.parse.urlsplit(self.public_base)
-        if public.scheme != "https" or not public.hostname:
-            die("[immich] public_base_url must be an absolute HTTPS URL")
+        if (
+            public.scheme != "https" or not public.hostname or public.username is not None
+            or "?" in self.public_base or "#" in self.public_base
+            or any(c.isspace() for c in self.public_base)
+        ):
+            die("[immich] use an HTTPS public_base_url without credentials, query or fragment")
 
     def _call(self, method: str, path: str, body=None):
         req = urllib.request.Request(
@@ -936,36 +941,36 @@ def resolve_open_password(args) -> str:
     return gen_password()
 
 
-def print_terminal_qr(url: str) -> bool:
-    """Render a link locally without exposing it in the process arguments."""
-    qrencode = shutil.which("qrencode")
-    if qrencode is None:
-        print(
-            "  ! QR code unavailable: install qrencode or copy the link above.",
-            file=sys.stderr,
-        )
-        return False
+def render_qr(url: str, *, png: bool) -> bytes:
+    """Pass the credential on stdin, never in the process list or a file."""
+    path = os.environ.get("PATH", os.defpath)
+    if sys.platform == "darwin":
+        # The unprivileged monitor's launchd PATH usually omits Homebrew.
+        path += ":/opt/homebrew/bin:/usr/local/bin"
+    executable = shutil.which("qrencode", path=path)
+    if not executable:
+        return b""
+    options = ["-t", "PNG", "-s", "9", "-o", "-"] if png else ["-t", "ANSIUTF8"]
     try:
-        result = subprocess.run(
-            [qrencode, "-t", "ANSIUTF8"],
-            input=url,
-            capture_output=True,
-            text=True,
-            timeout=10,
+        process = subprocess.run(
+            [executable, *options], input=url.encode("utf-8"), capture_output=True, timeout=10
         )
     except (OSError, subprocess.SubprocessError):
-        print(
-            "  ! QR code generation failed; the share link remains valid.",
-            file=sys.stderr,
-        )
+        return b""
+    if process.returncode or not process.stdout:
+        return b""
+    if png and not process.stdout.startswith(b"\x89PNG\r\n\x1a\n"):
+        return b""
+    return process.stdout
+
+
+def print_terminal_qr(url: str) -> bool:
+    data = render_qr(url, png=False)
+    if not data:
+        print("  ! QR code unavailable: check qrencode or copy the link.", file=sys.stderr)
         return False
-    if result.returncode != 0 or not result.stdout:
-        print(
-            "  ! QR code generation failed; the share link remains valid.",
-            file=sys.stderr,
-        )
-        return False
-    print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
+    text = data.decode("utf-8")
+    print(text, end="" if text.endswith("\n") else "\n")
     return True
 
 
@@ -1376,31 +1381,124 @@ def cmd_doctor(args, immich: Immich, edge: Edge):
     return 0
 
 
+def password_message(password: str, lang: str) -> str:
+    label = "Album password" if lang == "en" else "Mot de passe de l’album"
+    return f"{label}\n{password}"
+
+
+def invitation_note(value):
+    note = value.strip()
+    if len(note) > 500 or any(not c.isprintable() and c != "\n" for c in note):
+        raise argparse.ArgumentTypeError("use at most 500 characters without control codes")
+    return note
+
+
+def invitation_text(url: str, expires_at: str, lang: str, *, password=None, note="") -> str:
+    """Keep the secret out of the URL and include it only on explicit request."""
+    end = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+    if end.tzinfo is None:
+        raise ValueError("expiry requires a time zone")
+    local = end.astimezone()
+    offset = local.isoformat()[-6:]
+    if lang == "en":
+        body = (
+            f"Hi! Here’s the photo album 📷\n{url}\n\n"
+            f"Available until {local:%Y-%m-%d at %H:%M} (UTC{offset})."
+        )
+        separate = "I’ll send the password separately."
+    else:
+        body = (
+            f"Salut ! Voici le lien vers l’album photo 📷\n{url}\n\n"
+            f"Tu peux le consulter jusqu’au {local:%d/%m/%Y à %H:%M} (UTC{offset})."
+        )
+        separate = "Je t’envoie le mot de passe séparément."
+    if note:
+        body = note + "\n\n" + body.split("\n", 1)[1]
+    if password is not None:
+        return body + "\n\n" + password_message(password, lang)
+    return body + "\n" + separate
+
+
+def cmd_message(args, immich: Immich, edge: Edge):
+    """Print only the text to share. Do not reconcile state under a read lock."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", args.key):
+        die("expected a share key or prefix")
+    matches = [k for k in args.managed_state.keys() if k.startswith(args.key)]
+    if len(matches) != 1:
+        die("use a unique managed key prefix from 'immich-share list'")
+    key = matches[0]
+    link = next((s for s in immich.list_links() if s.get("key") == key), None)
+    if not link or not link.get("expiresAt") or expired(link):
+        die("share is missing, expired or has no expiry")
+    if not {GLOBALS_SNIPPET_NAME, f"{key}.caddy"}.issubset(edge.list_snippets()):
+        die("share route is not published")
+    url = f"{immich.public_base}/share/{key}"
+    if args.qr:
+        if not print_terminal_qr(url):
+            raise SystemExit(1)
+        return
+    print(invitation_text(url, link["expiresAt"], args.lang, note=args.note))
+
+
 def cmd_open(args, immich: Immich, edge: Edge):
-    """Create the link and open the edge. With --json, stdout carries exactly
-    one JSON object and every progress line goes to stderr, so a caller never
-    has to parse human-readable output."""
+    """Validate the entire batch before publishing, then report each success."""
+    if getattr(args, "json_output", False) and (
+        getattr(args, "qr", False) or getattr(args, "qr_with_password", False)
+    ):
+        die("terminal QR output cannot be combined with --json")
+    note = getattr(args, "note", "")
+    if note and not (args.whatsapp or args.whatsapp_with_password):
+        die("use --note with --whatsapp or --whatsapp-with-password")
+    names = args.for_ if isinstance(args.for_, list) else [args.for_]
+    recipients = [clean_description(name) for name in names]
     json_output = getattr(args, "json_output", False)
-    machine_stdout = sys.stdout
-    with contextlib.redirect_stdout(sys.stderr if json_output else sys.stdout):
-        result = _open_share(args, immich, edge)
-    if json_output:
-        json.dump(result, machine_stdout, sort_keys=True)
-        machine_stdout.write("\n")
-        machine_stdout.flush()
-
-
-def _open_share(args, immich: Immich, edge: Edge) -> dict:
+    if len(recipients) > 1:
+        if json_output or args.prompt_password or args.password_file:
+            die("multiple recipients require generated passwords and human output")
+        labels = {name.casefold() for name in recipients}
+        if "" in labels or len(labels) != len(recipients):
+            die("use distinct, non-empty recipient labels")
     album = immich.find_album(args.album)
+    for index, name in enumerate(recipients):
+        if len(recipients) > 1:
+            print(f"\n[{index + 1}/{len(recipients)}] {name}", flush=True)
+        try:
+            with contextlib.redirect_stdout(sys.stderr if json_output else sys.stdout):
+                result = _open_share(args, immich, edge, album, name)
+        except BaseException:
+            if len(recipients) > 1:
+                print(
+                    f"Stopped after {index} successful share(s). "
+                    "Check 'immich-share list' before retrying.",
+                    file=sys.stderr,
+                )
+            raise
+        if getattr(args, "whatsapp_with_password", False):
+            result["message"] = invitation_text(
+                result["link"], result["expiresAt"], args.lang, password=result["password"], note=note
+            )
+        elif getattr(args, "whatsapp", False):
+            result["message"] = invitation_text(result["link"], result["expiresAt"], args.lang, note=note)
+            result["passwordMessage"] = password_message(result["password"], args.lang)
+        if json_output:
+            json.dump(result, sys.stdout, sort_keys=True)
+            print(flush=True)
+        elif "message" in result:
+            print("\n── Message 1/2 ──" if "passwordMessage" in result else "\n── WhatsApp ──")
+            print(result["message"])
+            if "passwordMessage" in result:
+                print("── Message 2/2 ──")
+                print(result["passwordMessage"])
+            print("──────────────", flush=True)
+
+
+def _open_share(args, immich: Immich, edge: Edge, album: dict, description: str) -> dict:
     prior_active = managed_links(immich, args.managed_state)
     ttl = parse_ttl(args.ttl)
     if ttl > args.max_ttl:
         die(f"TTL {args.ttl} exceeds the configured maximum")
     expires_at = (datetime.now(timezone.utc) + ttl).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     password = resolve_open_password(args)
-    # HIGH: the description is inserted into an imported Caddy comment. Remove
-    # line breaks so it cannot inject directives.
-    description = clean_description(args.for_ or "")
 
     link = immich.create_link(
         album["id"],
@@ -1460,10 +1558,29 @@ def _open_share(args, immich: Immich, edge: Edge) -> dict:
             args.managed_state.remove([key])
         raise
 
-    print()
     public_link = f"{immich.public_base}/share/{key}"
+    if not getattr(args, "json_output", False):
+        _print_credentials(args, public_link, password, expires_at, description)
+    return {
+        "key": key,
+        "link": public_link,
+        "password": password,
+        "expiresAt": expires_at,
+        "description": description,
+        "album": {
+            "name": album.get("albumName", ""),
+            "assetCount": album.get("assetCount"),
+        },
+        "allowDownload": bool(args.allow_download),
+    }
+
+
+def _print_credentials(args, public_link, password, expires_at, description):
+    print()
     print(f"  Link     : {public_link}")
-    print(f"  Password : {password}")
+    combined = getattr(args, "whatsapp_with_password", False)
+    if not (combined or getattr(args, "whatsapp", False)):
+        print(f"  Password : {password}")
     print(f"  Expires  : {expires_at}  (TTL {args.ttl})")
     if description:
         print(f"  For      : {description}")
@@ -1481,24 +1598,14 @@ def _open_share(args, immich: Immich, edge: Edge) -> dict:
             else:
                 print("  The QR code contains only the link. Send the password separately.")
     print()
-    if qr_with_password:
+    if combined:
+        print("  Anyone with the complete message can open the album.")
+    elif qr_with_password:
         print("  📤 One-scan mode: send the QR as a credential; anyone holding it can unlock the share.")
     else:
         print(
             "  📤 Two-channel rule: send the link by email/WhatsApp and the password by SMS/Signal/voice."
         )
-    return {
-        "key": key,
-        "link": public_link,
-        "password": password,
-        "expiresAt": expires_at,
-        "description": description,
-        "album": {
-            "name": album.get("albumName", ""),
-            "assetCount": album.get("assetCount"),
-        },
-        "allowDownload": bool(args.allow_download),
-    }
 
 
 def cmd_list(args, immich: Immich, edge: Edge):
@@ -1683,7 +1790,22 @@ def main():
         help="24h, 48h, 7d, etc. (otherwise [sharing] default_ttl)",
     )
     po.add_argument(
-        "--for", dest="for_", default="", help="recipient label (one link per person)"
+        "--for", dest="for_", action="append", metavar="NAME",
+        help="recipient label (repeat for separate links and passwords)",
+    )
+    po.add_argument("--note", type=invitation_note, default="", help="replace the invitation greeting")
+    messages = po.add_mutually_exclusive_group()
+    messages.add_argument(
+        "--whatsapp", action="store_true",
+        help="print separate messages for the link and the password",
+    )
+    messages.add_argument(
+        "--whatsapp-with-password", action="store_true",
+        help="print one message containing both link and password (treat as a credential)",
+    )
+    po.add_argument(
+        "--lang", choices=("fr", "en"), default="fr",
+        help="language for the invitation (default: fr)",
     )
     po.add_argument(
         "--json",
@@ -1727,6 +1849,14 @@ def main():
         help="disable downloads for this share",
     )
     po.set_defaults(fn=cmd_open, allow_download=None)
+
+    pm = sub.add_parser("message", help="print only the invitation for an active managed share")
+    pm.add_argument("key", help="share key or unique prefix from list")
+    pm.add_argument("--lang", choices=("fr", "en"), default="fr")
+    content = pm.add_mutually_exclusive_group()
+    content.add_argument("--note", type=invitation_note, default="", help="replace the invitation greeting")
+    content.add_argument("--qr", action="store_true", help="show a link-only terminal QR instead of text")
+    pm.set_defaults(fn=cmd_message)
 
     pl = sub.add_parser("list", help="active links and portal state")
     pl.add_argument(
@@ -1775,9 +1905,9 @@ def main():
                 die("invalid [sharing] default_allow_download — expected true or false")
     # One owner is still required operationally, but this prevents concurrent
     # monitor, cron, and terminal mutations on the same controller.
-    # Read-only commands take a shared lock: list and doctor may overlap each
+    # Read-only commands take a shared lock and may overlap each
     # other and never write state. A mutating command still waits for them.
-    with args.managed_state.lock(exclusive=args.cmd not in {"list", "doctor"}):
+    with args.managed_state.lock(exclusive=args.cmd not in {"list", "message", "doctor"}):
         result = args.fn(args, Immich(cfg), Edge(cfg))
     if isinstance(result, int):
         raise SystemExit(result)
